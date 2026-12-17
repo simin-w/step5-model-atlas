@@ -5,7 +5,7 @@ const el = (tag,cls,html)=>{const n=document.createElement(tag); if(cls)n.classN
 const esc = s => String(s).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
 const fmt = n => n.toLocaleString("en-US");
 const shp = a => "[" + a.join(", ") + "]";
-const state = { view:"atlas", layer:3, op:null, tp:4, filter:"all", q:"", drill:null, tab:"io" };
+const state = { view:"atlas", layer:3, op:null, tp:4, filter:"all", q:"", stack:[], tab:"io", detail:true };
 function local(tp){
   const qh=C.heads/tp, kvh=Math.max(1,C.kvGroups/tp), ih=Math.max(1,C.experts/tp);
   return { qh,kvh,q:qh*C.headDim,kv:kvh*C.headDim,g:qh,idx:Math.max(1,16/tp),experts:ih,inter:C.inter/tp };
@@ -83,171 +83,186 @@ const COMPOSITE = {
   gate_o: ["gate_proj","gate_apply","o_proj"],
   moe_block: ["router","experts","shared"]
 };
+const SUBS={
+  attn_sub:{t:"注意力子层",d:"输入归一化 → QKV 投影与 RoPE → 注意力 → 逐头门控与输出投影。点开看内部四个阶段。"},
+  ffn_sub:{t:"前馈子层",d:"后置归一化 → MoE 或稠密 FFN。点开看内部。"}
+};
+function childrenOf(id,L){
+  if(id==="attn_sub") return ["input_norm","qkv_rope"].concat(L.sparse?["dsa_indexer",'sparse_attn']:["sliding_attn"]).concat(["gate_o"]);
+  if(id==="ffn_sub") return ["post_norm", L.moe?"moe_block":"dense_mlp"];
+  return COMPOSITE[id]||[];
+}
+function isComp(id,L){ return id==="attn_sub"||id==="ffn_sub"||!!COMPOSITE[id]; }
+function leavesOf(id,L){
+  if(!isComp(id,L)) return [id];
+  return childrenOf(id,L).flatMap(c=>leavesOf(c,L));
+}
 function leafDefs(L,tp){
   const p=local(tp), S=A.sparse, D={};
-  const put=(id,cat,f,io)=>{ D[id]={id,cat,f,io,keys:K[id]||[],ref:REF[id]||"",va:VA[id]||""}; };
-  put("res_in","res","r : fp32 residual in","[M,"+C.hidden+"] fp32");
-  put("res_out","res","r'' -> next layer","[M,"+C.hidden+"] fp32");
-  put("sub_in","res","来自上游","-");
-  put("sub_out","res","回到上层","-");
-  put("out_q","res","rotated Q","[M,"+p.qh+","+C.headDim+"]");
-  put("out_k","res","rotated K","[M,"+p.kvh+","+C.headDim+"]");
-  put("out_v","res","raw V","[M,"+p.kvh+","+C.headDim+"]");
-  if(L.kind==="mtp") put("mtp_fuse","mtp","h = eh_proj(concat(enorm(e), hnorm(h)))","[M,"+C.hidden+"] x2 -> [M,"+C.hidden+"]");
-  put("input_norm","norm","y = x * rsqrt(mean(x^2)+eps) * w","[M,"+C.hidden+"] fp32 -> bf16");
-  put("q_proj","proj","q = x Wq^T","[M,"+C.hidden+"] -> [M,"+p.q+"]");
-  put("k_proj","proj","k = x Wk^T","[M,"+C.hidden+"] -> [M,"+p.kv+"]");
-  put("v_proj","proj","v = x Wv^T","[M,"+C.hidden+"] -> [M,"+p.kv+"]");
-  put("q_norm","attn","q = rmsnorm(q) * wq","per head, axis="+C.headDim);
-  put("k_norm","attn","k = rmsnorm(k) * wk","per head, axis="+C.headDim);
-  put("rope_apply","attn","rope(q,k) span="+L.rotarySpan+" theta="+L.ropeTheta,"rotary "+L.rotarySpan+"/"+C.headDim);
-  put("qkv_rope","proj","q/k/v = xW^T; q,k = rmsnorm; rope(span="+L.rotarySpan+")","[M,"+C.hidden+"] -> q[M,"+p.q+"] kv[M,"+p.kv+"]");
+  const B="[B, S, ";
+  const put=(id,cat,f,sym,act)=>{ D[id]={id,cat,f,sym,act,io:sym,keys:K[id]||[],ref:REF[id]||"",va:VA[id]||""}; };
+  put("t_in","tensor","","[B, S, H]",B+C.hidden+"] fp32");
+  put("t_mid","tensor","","[B, S, H]",B+C.hidden+"] fp32");
+  put("t_out","tensor","","[B, S, H]",B+C.hidden+"] fp32");
+  put("t_x","tensor","","[B, S, H]",B+C.hidden+"]");
+  put("t_y","tensor","","[B, S, H]",B+C.hidden+"]");
+  put("t_o","tensor","","[B, S, Nq, D]",B+p.qh+", "+C.headDim+"]");
+  put("t_idx","tensor","","[B, S, Nkv, topk]",B+C.kvGroups+", "+S.topk+"]");
+  put("out_q","tensor","","[B, S, Nq, D]",B+p.qh+", "+C.headDim+"]");
+  put("out_k","tensor","","[B, S, Nkv, D]",B+p.kvh+", "+C.headDim+"]");
+  put("out_v","tensor","","[B, S, Nkv, D]",B+p.kvh+", "+C.headDim+"]");
+  put("add1","add","r = r + attn_out","[B, S, H] fp32",B+C.hidden+"] fp32");
+  put("add2","add","r = r + ffn_out","[B, S, H] fp32",B+C.hidden+"] fp32");
+  put("attn_sub","attn","norm -> qkv+rope -> attention -> gate+o_proj","[B,S,H] -> [B,S,H]",B+C.hidden+"] -> "+B+C.hidden+"]");
+  put("ffn_sub","moe","post_norm -> MoE / dense FFN","[B,S,H] -> [B,S,H]",B+C.hidden+"] -> "+B+C.hidden+"]");
+  if(L.kind==="mtp") put("mtp_fuse","mtp","h = eh_proj(concat(enorm(e), hnorm(h)))","[B,S,H] x2 -> [B,S,H]",B+C.hidden+"] x2 -> "+B+C.hidden+"]");
+  put("input_norm","norm","y = x * rsqrt(mean(x^2)+eps) * w","[B,S,H] -> [B,S,H]",B+C.hidden+"] fp32 -> bf16");
+  put("q_proj","proj","q = x Wq^T","[B,S,H] -> [B,S,Nq,D]",B+C.hidden+"] -> "+B+p.qh+", "+C.headDim+"]");
+  put("k_proj","proj","k = x Wk^T","[B,S,H] -> [B,S,Nkv,D]",B+C.hidden+"] -> "+B+p.kvh+", "+C.headDim+"]");
+  put("v_proj","proj","v = x Wv^T","[B,S,H] -> [B,S,Nkv,D]",B+C.hidden+"] -> "+B+p.kvh+", "+C.headDim+"]");
+  put("q_norm","attn","q = rmsnorm(q) * wq","axis = D","axis = "+C.headDim);
+  put("k_norm","attn","k = rmsnorm(k) * wk","axis = D","axis = "+C.headDim);
+  put("rope_apply","attn","rope(q,k)","span "+L.rotarySpan+"/D, theta "+L.ropeTheta,"span "+L.rotarySpan+"/"+C.headDim+", theta "+L.ropeTheta);
+  put("qkv_rope","proj","q/k/v = xW^T; q,k = rmsnorm; rope","[B,S,H] -> q[B,S,Nq,D] kv[B,S,Nkv,D]",B+C.hidden+"] -> q"+B+p.qh+","+C.headDim+"] kv"+B+p.kvh+","+C.headDim+"]");
   if(L.sparse){
-    put("idx_q","dsa","qi = x Wqi^T","[M,"+p.idx+","+S.proxy_dim+"]");
-    put("idx_k","dsa","ki = x Wki^T","[M,"+S.proxy_dim+"] MQA");
-    put("idx_z","dsa","zi = x Wzi^T","[M,"+S.proxy_dim+"]");
-    put("idx_w","dsa","w = x Ww^T","[M,"+p.idx+"] fp32");
-    put("idx_qnorm","dsa","qi = rmsnorm(qi); rope("+S.sparse_indexer_rope_dim+")","axis="+S.proxy_dim);
-    put("idx_knorm","dsa","ki = layernorm(ki); rope("+S.sparse_indexer_rope_dim+")","axis="+S.proxy_dim+" + bias");
-    put("summary","dsa","a=softmax_tokens(z); s_r=sum_t a_t*k_t","R=ceil(T/"+S.region_block_size+") -> [R,"+S.proxy_dim+"]");
-    put("score","dsa","score=sum_h relu(qi_h . s_r)*w_h","["+C.kvGroups+"*M,R] fp32");
-    put("topk","dsa","idx=topk(score,"+S.topk+")+current","["+C.kvGroups+"*M,"+S.topk+"]");
-    put("dsa_indexer","dsa","project -> norm -> compress -> score -> top"+S.topk,"<= "+(S.topk*S.region_block_size+S.region_block_size)+" keys/query");
-    put("sparse_attn","dsa","softmax(qk^T/sqrt("+C.headDim+"))v on selected regions","[M,"+p.qh+","+C.headDim+"]");
+    put("idx_q","dsa","qi = x Wqi^T","[B,S,H] -> [B,S,Ni,P]",B+C.hidden+"] -> "+B+p.idx+", "+S.proxy_dim+"]");
+    put("idx_k","dsa","ki = x Wki^T","[B,S,H] -> [B,S,P]",B+C.hidden+"] -> "+B+S.proxy_dim+"]");
+    put("idx_z","dsa","zi = x Wzi^T","[B,S,H] -> [B,S,P]",B+C.hidden+"] -> "+B+S.proxy_dim+"]");
+    put("idx_w","dsa","w = x Ww^T","[B,S,H] -> [B,S,Ni]",B+C.hidden+"] -> "+B+p.idx+"] fp32");
+    put("idx_qnorm","dsa","qi = rmsnorm(qi); rope","axis = P","axis = "+S.proxy_dim);
+    put("idx_knorm","dsa","ki = layernorm(ki); rope","axis = P (+bias)","axis = "+S.proxy_dim);
+    put("summary","dsa","a=softmax_tokens(z); s_r=sum_t a_t*k_t","[B,R,P]",B+"R, "+S.proxy_dim+"], R=ceil(T/"+S.region_block_size+")");
+    put("score","dsa","score=sum_h relu(qi_h . s_r)*w_h","[B*Nkv, S, R] fp32","[B*"+C.kvGroups+", S, R] fp32");
+    put("topk","dsa","idx=topk(score,topk)+current","[B*Nkv, S, topk]","[B*"+C.kvGroups+", S, "+S.topk+"]");
+    put("dsa_indexer","dsa","project -> norm -> compress -> score -> topk","<= topk*region keys/query","<= "+(S.topk*S.region_block_size+S.region_block_size)+" keys/query");
+    put("sparse_attn","dsa","softmax(qk^T/sqrt(D))v on selected regions","[B,S,Nq,D]",B+p.qh+", "+C.headDim+"]");
   } else {
-    put("sliding_attn","attn","softmax(qk^T/sqrt("+C.headDim+"))v, window="+C.window,"<= "+C.window+" keys/query");
+    put("sliding_attn","attn","softmax(qk^T/sqrt(D))v, window W","[B,S,Nq,D], W="+C.window,B+p.qh+", "+C.headDim+"], window "+C.window);
   }
-  put("kv_cache","state",L.sparse?"write K/V + region summaries":"write K/V into ring buffer",L.sparse?"full length":"ring "+C.window);
-  put("gate_proj","proj","g = x Wg^T","[M,"+p.g+"]");
-  put("gate_apply","proj","o = o * bf16(sigmoid(g))","per head broadcast over "+C.headDim);
-  put("o_proj","proj","y = o Wo^T","[M,"+p.q+"] -> [M,"+C.hidden+"] local");
-  put("gate_o","proj","o=(o*sigmoid(xWg^T))Wo^T","[M,"+p.q+"] -> [M,"+C.hidden+"]");
-  put("add_attn","norm","r = r + o.float()","[M,"+C.hidden+"] fp32");
-  put("post_norm","norm","y = rmsnorm(r) * w","[M,"+C.hidden+"] fp32 -> bf16");
+  put("gate_proj","proj","g = x Wg^T","[B,S,H] -> [B,S,Nq]",B+C.hidden+"] -> "+B+p.g+"]");
+  put("gate_apply","proj","o = o * bf16(sigmoid(g))","per head over D","per head over "+C.headDim);
+  put("o_proj","proj","y = o Wo^T","[B,S,Nq*D] -> [B,S,H]",B+p.q+"] -> "+B+C.hidden+"] local");
+  put("gate_o","proj","o=(o*sigmoid(xWg^T))Wo^T","[B,S,Nq*D] -> [B,S,H]",B+p.q+"] -> "+B+C.hidden+"]");
+  put("post_norm","norm","y = rmsnorm(r) * w","[B,S,H] -> [B,S,H]",B+C.hidden+"] fp32 -> bf16");
   if(L.moe){
-    put("router","moe","p=sigmoid(xWg^T); i=topk(p+bias,"+C.topk+"); w=norm(p[i])*"+C.routerScale,"idx[M,"+C.topk+"] w[M,"+C.topk+"]");
-    put("experts","moe","y=sum_j w_j*down_j(clamp_swiglu(gate_j,up_j))",p.experts+" experts/rank, inner "+C.expertInner);
-    put("shared","moe","y=down(clamp_swiglu(gate(x),up(x)))","inner "+C.sharedInner+", all tokens");
-    put("moe_block","moe","route top"+C.topk+" of "+C.experts+" + shared expert",p.experts+" experts/rank");
+    put("router","moe","p=sigmoid(xWg^T); i=topk(p+bias,K); w=norm(p[i])*scale","[B,S,H] -> [B,S,K]",B+C.hidden+"] -> "+B+C.topk+"]");
+    put("experts","moe","y=sum_j w_j*down_j(clamp_swiglu(gate_j,up_j))","E experts, inner Ei",p.experts+" experts/rank, inner "+C.expertInner);
+    put("shared","moe","y=down(clamp_swiglu(gate(x),up(x)))","inner Es, all tokens","inner "+C.sharedInner);
+    put("moe_block","moe","route top-K of E + shared expert","[B,S,H] -> [B,S,H]",B+C.hidden+"] -> "+B+C.hidden+"]");
   } else {
-    put("dense_mlp","moe","y=down(clamp_swiglu(gate(x),up(x)))","inner "+(L.kind==="mtp"?C.inter:p.inter));
+    put("dense_mlp","moe","y=down(clamp_swiglu(gate(x),up(x)))","[B,S,H] -> [B,S,I] -> [B,S,H]",B+C.hidden+"] -> "+B+(L.kind==="mtp"?C.inter:p.inter)+"] -> "+B+C.hidden+"]");
   }
-  put("merge_ff","norm","r = r + (routed + shared).float()","[M,"+C.hidden+"] fp32");
-  if(L.kind==="mtp") put("mtp_head","mtp","logits = rmsnorm(h) Wout^T","[M,"+C.vocab+"]");
-  Object.keys(COMPOSITE).forEach(cid=>{ if(D[cid]) D[cid].keys = COMPOSITE[cid].flatMap(k=>K[k]||[]); });
+  if(L.kind==="mtp") put("mtp_head","mtp","logits = rmsnorm(h) Wout^T","[B,S,H] -> [B,S,V]",B+C.hidden+"] -> "+B+C.vocab+"]");
+  const TT={t_in:"X · hidden_states / residual stream",t_mid:"U · updated residual stream",t_out:"Y · layer output residual",
+    t_x:"x · 上游输入",t_y:"y · 本子层输出",t_o:"o · attention output",t_idx:"selected region ids",
+    out_q:"q · rotated",out_k:"k · rotated",out_v:"v · raw"};
+  Object.keys(TT).forEach(k=>{ if(D[k]) D[k].title=TT[k]; });  ["attn_sub","ffn_sub"].concat(Object.keys(COMPOSITE)).forEach(cid=>{
+    if(D[cid]) D[cid].keys = leavesOf(cid,L).flatMap(k=>K[k]||[]);
+  });
   return D;
 }
-function opsFor(L,tp,drill){
-  const D=leafDefs(L,tp);
-  const ids = drill ? subIds(drill) : topIds(L);
-  return ids.map(id=>D[id]).filter(Boolean);
-}
-function topIds(L){
-  const a=["res_in"];
-  if(L.kind==="mtp") a.push("mtp_fuse");
-  a.push("input_norm","qkv_rope");
-  if(L.sparse) a.push("dsa_indexer","sparse_attn"); else a.push("sliding_attn");
-  a.push("kv_cache","gate_o","add_attn","post_norm");
-  a.push(L.moe?"moe_block":"dense_mlp");
-  a.push("merge_ff","res_out");
-  if(L.kind==="mtp") a.push("mtp_head");
-  return a;
-}
-function subIds(drill){
-  if(drill==="qkv_rope") return ["sub_in","q_proj","k_proj","v_proj","q_norm","k_norm","rope_apply","out_q","out_k","out_v"];
-  if(drill==="dsa_indexer") return ["sub_in","idx_q","idx_k","idx_z","idx_w","idx_qnorm","idx_knorm","summary","score","topk","sub_out"];
-  if(drill==="gate_o") return ["sub_in","gate_proj","gate_apply","o_proj","sub_out"];
-  if(drill==="moe_block") return ["sub_in","router","experts","shared","sub_out"];
+function levelIds(L,level){
+  if(!level){ const a=["t_in","attn_sub","add1","t_mid","ffn_sub","add2","t_out"];
+    if(L.kind==="mtp") return ["mtp_fuse"].concat(a).concat(["mtp_head"]); return a; }
+  if(level==="attn_sub") return ["t_x","input_norm","qkv_rope"].concat(L.sparse?["dsa_indexer","sparse_attn"]:["sliding_attn"]).concat(["gate_o","t_y"]);
+  if(level==="ffn_sub") return ["t_x","post_norm",L.moe?"moe_block":"dense_mlp","t_y"];
+  if(level==="qkv_rope") return ["t_x","q_proj","k_proj","v_proj","q_norm","k_norm","rope_apply","out_q","out_k","out_v"];
+  if(level==="dsa_indexer") return ["t_x","idx_q","idx_k","idx_z","idx_w","idx_qnorm","idx_knorm","summary","score","topk","t_idx"];
+  if(level==="gate_o") return ["t_o","gate_proj","gate_apply","o_proj","t_y"];
+  if(level==="moe_block") return ["t_x","router","experts","shared","t_y"];
   return [];
 }
-function tensorsFor(L,op){ return L.tensors.filter(t=>op.keys.some(re=>re.test(t.name))); }
-const TOPCOL=[{x:0,w:40},{x:74,w:300},{x:406,w:196},{x:634,w:230}];
+function opsFor(L,tp,level){ const D=leafDefs(L,tp); return levelIds(L,level).map(id=>D[id]).filter(Boolean); }
+function tensorsFor(L,op){ return L.tensors.filter(t=>(op.keys||[]).some(re=>re.test(t.name))); }
+const TOPCOL=[{x:0,w:40},{x:74,w:320},{x:426,w:210},{x:668,w:230}];
 const SUBCOL=[{x:0,w:236},{x:266,w:236},{x:532,w:236}];
-const ROW_H=88;
-const HGT={tensor:58,weight:56,op:62,comp:66,add:40,state:58};
+const ROW_H=92;
+const HGT={tensor:60,weight:68,op:66,comp:70,add:40,state:60};
 function shortKey(names){
   if(!names.length) return "";
   const s=names[0].replace(/^model\.layers\.\d+\./,"").replace(/\.weight$/,"");
   return names.length>1 ? s+" +"+(names.length-1) : s;
 }
-function buildTopo(L,tp,drill){
+function buildTopo(L,tp,level){
   const D=leafDefs(L,tp), nodes=[], edges=[];
-  const cols = drill?SUBCOL:TOPCOL;
-  const push=(o)=>{ nodes.push(o); return o; };
-  const op=(id,col,row,type)=>{ const d=D[id]; if(!d) return null;
-    return push({id,type:type||(COMPOSITE[id]?"comp":"op"),cat:d.cat,col,row,keys:d.keys,f:d.f,io:d.io,ref:d.ref,va:d.va}); };
-  const tensor=(id,row,title,shape,col)=>push({id,type:"tensor",cat:"tensor",col:col==null?1:col,row,title,shape,keys:[],f:"",io:shape,ref:"",va:""});
-  const weight=(id,row,parent,col)=>{ const d=D[parent]; if(!d||!d.keys.length) return null;
-    const names=(L.tensors.filter(t=>d.keys.some(re=>re.test(t.name)))).map(t=>t.name);
+  const wide = !level || level==="attn_sub" || level==="ffn_sub";
+  const cols = wide?TOPCOL:SUBCOL;
+  const push=o=>{ nodes.push(o); return o; };
+  const node=(id,col,row,forceType)=>{ const d=D[id]; if(!d) return null;
+    const type = forceType || (d.cat==="tensor"?"tensor":(d.cat==="add"?"add":(isComp(id,L)?"comp":"op")));
+    return push(Object.assign({},d,{type,col,row})); };
+  const weight=(id,row,parent)=>{ const d=D[parent]; if(!d||!d.keys.length) return null;
+    const names=L.tensors.filter(t=>d.keys.some(re=>re.test(t.name))).map(t=>t.name);
     if(!names.length) return null;
-    return push({id,type:"weight",cat:"weight",col:col==null?2:col,row,title:shortKey(names),shape:names.length+" 个权重键",keys:d.keys,parent,f:d.f,io:d.io,ref:d.ref,va:d.va}); };
-  const add=(id,row)=>push({id,type:"add",cat:"add",col:1,row,title:"+",shape:"fp32 residual add",keys:[],f:"r = r + branch",io:"[M,"+C.hidden+"] fp32",ref:REF.add_attn,va:VA.add_attn});
+    return push({id,type:"weight",cat:"weight",col:2,row,title:shortKey(names),sym:names.length+" 个权重键",act:names.length+" tensors",keys:d.keys,parent,f:d.f,io:d.sym}); };
   const link=(a,b,kind)=>edges.push({a,b,kind:kind||"main"});
-  if(drill){ return buildSub(L,D,drill,op,tensor,weight,link,nodes,edges); }
   let row=0;
-  if(L.kind==="mtp"){ op("mtp_fuse",1,row,"op"); weight("w_fuse",row,"mtp_fuse"); link("mtp_fuse","t_in"); link("w_fuse","mtp_fuse","weight"); row++; }
-  tensor("t_in",row,"X · hidden_states / residual stream","[M, "+C.hidden+"] fp32"); row++;
-  op("input_norm",1,row); weight("w_in",row,"input_norm"); link("t_in","input_norm"); link("w_in","input_norm","weight"); row++;
-  op("qkv_rope",1,row); weight("w_qkv",row,"qkv_rope"); link("input_norm","qkv_rope"); link("w_qkv","qkv_rope","weight");
-  const attn=L.sparse?"sparse_attn":"sliding_attn";
-  if(L.sparse){ op("dsa_indexer",3,row); link("input_norm","dsa_indexer","branch"); link("dsa_indexer",attn,"branch"); }
-  row++;
-  op(attn,1,row,"op"); op("kv_cache",3,row,"state"); link("qkv_rope",attn); link(attn,"kv_cache","state"); link("kv_cache",attn,"state"); row++;
-  op("gate_o",1,row); weight("w_gate",row,"gate_o"); link(attn,"gate_o"); link("w_gate","gate_o","weight"); row++;
-  add("add1",row); link("gate_o","add1"); link("t_in","add1","residual"); row++;
-  tensor("t_mid",row,"U · updated residual stream","[M, "+C.hidden+"] fp32"); link("add1","t_mid"); row++;
-  op("post_norm",1,row); weight("w_post",row,"post_norm"); link("t_mid","post_norm"); link("w_post","post_norm","weight"); row++;
-  const ff=L.moe?"moe_block":"dense_mlp";
-  op(ff,1,row); weight("w_ff",row,ff); link("post_norm",ff); link("w_ff",ff,"weight"); row++;
-  add("add2",row); link(ff,"add2"); link("t_mid","add2","residual"); row++;
-  tensor("t_out",row,"Y · layer output residual","[M, "+C.hidden+"] fp32"); link("add2","t_out"); row++;
-  if(L.kind==="mtp"){ op("mtp_head",3,row,"op"); weight("w_head",row,"mtp_head",2); row++; link("t_out","mtp_head","branch"); link("w_head","mtp_head","weight"); }
-  return {nodes,edges,rows:row,cols};
-}
-function buildSub(L,D,drill,op,tensor,weight,link,nodes,edges){
-  if(drill==="qkv_rope"){
-    tensor("t_x",0,"x · normalized hidden","[M, "+C.hidden+"]",1);
-    op("q_proj",0,1,"op"); op("k_proj",1,1,"op"); op("v_proj",2,1,"op");
-    op("q_norm",0,2,"op"); op("k_norm",1,2,"op");
-    op("rope_apply",1,3,"op");
-    tensor("out_q",4,"q · rotated","[M, "+C.heads/state.tp+", "+C.headDim+"]",0);
-    tensor("out_k",4,"k · rotated","[M, "+Math.max(1,C.kvGroups/state.tp)+", "+C.headDim+"]",1);
-    tensor("out_v",4,"v · raw","[M, "+Math.max(1,C.kvGroups/state.tp)+", "+C.headDim+"]",2);
+  if(!level){
+    if(L.kind==="mtp"){ node("mtp_fuse",1,row,"op"); weight("w_fuse",row,"mtp_fuse"); link("mtp_fuse","t_in"); link("w_fuse","mtp_fuse","weight"); row++; }
+    node("t_in",1,row++);
+    node("attn_sub",1,row); weight("w_attn",row,"attn_sub"); link("t_in","attn_sub"); link("w_attn","attn_sub","weight"); row++;
+    node("add1",1,row++); link("attn_sub","add1"); link("t_in","add1","residual");
+    node("t_mid",1,row++); link("add1","t_mid");
+    node("ffn_sub",1,row); weight("w_ffn",row,"ffn_sub"); link("t_mid","ffn_sub"); link("w_ffn","ffn_sub","weight"); row++;
+    node("add2",1,row++); link("ffn_sub","add2"); link("t_mid","add2","residual");
+    node("t_out",1,row++); link("add2","t_out");
+    if(L.kind==="mtp"){ node("mtp_head",1,row,"op"); weight("w_head",row,"mtp_head"); link("t_out","mtp_head"); link("w_head","mtp_head","weight"); row++; }
+    return {nodes,edges,rows:row,cols};
+  }
+  if(level==="attn_sub"){
+    node("t_x",1,row++);
+    node("input_norm",1,row); weight("w_in",row,"input_norm"); link("t_x","input_norm"); link("w_in","input_norm","weight"); row++;
+    node("qkv_rope",1,row); weight("w_qkv",row,"qkv_rope"); link("input_norm","qkv_rope"); link("w_qkv","qkv_rope","weight");
+    const attn=L.sparse?"sparse_attn":"sliding_attn";
+    if(L.sparse){ node("dsa_indexer",3,row); link("input_norm","dsa_indexer","branch"); link("dsa_indexer",attn,"branch"); }
+    row++;
+    node(attn,1,row++,"op"); link("qkv_rope",attn);
+    node("gate_o",1,row); weight("w_gate",row,"gate_o"); link(attn,"gate_o"); link("w_gate","gate_o","weight"); row++;
+    node("t_y",1,row++); link("gate_o","t_y");
+    return {nodes,edges,rows:row,cols};
+  }
+  if(level==="ffn_sub"){
+    node("t_x",1,row++);
+    node("post_norm",1,row); weight("w_post",row,"post_norm"); link("t_x","post_norm"); link("w_post","post_norm","weight"); row++;
+    const ff=L.moe?"moe_block":"dense_mlp";
+    node(ff,1,row); weight("w_ff",row,ff); link("post_norm",ff); link("w_ff",ff,"weight"); row++;
+    node("t_y",1,row++); link(ff,"t_y");
+    return {nodes,edges,rows:row,cols};
+  }
+  if(level==="qkv_rope"){
+    node("t_x",1,0);
+    node("q_proj",0,1,"op"); node("k_proj",1,1,"op"); node("v_proj",2,1,"op");
+    node("q_norm",0,2,"op"); node("k_norm",1,2,"op"); node("rope_apply",1,3,"op");
+    node("out_q",0,4); node("out_k",1,4); node("out_v",2,4);
     link("t_x","q_proj"); link("t_x","k_proj"); link("t_x","v_proj");
     link("q_proj","q_norm"); link("k_proj","k_norm");
     link("q_norm","rope_apply"); link("k_norm","rope_apply");
     link("rope_apply","out_q"); link("rope_apply","out_k"); link("v_proj","out_v");
-    return {nodes,edges,rows:5,cols:SUBCOL};
+    return {nodes,edges,rows:5,cols};
   }
-  if(drill==="dsa_indexer"){
-    tensor("t_x",0,"x · normalized hidden","[M, "+C.hidden+"]",1);
-    op("idx_q",0,1,"op"); op("idx_k",1,1,"op"); op("idx_z",2,1,"op");
-    op("idx_qnorm",0,2,"op"); op("idx_knorm",1,2,"op");
-    op("idx_w",0,3,"op"); op("summary",1,3,"op");
-    op("score",1,4,"op"); op("topk",1,5,"op");
-    tensor("t_idx",6,"selected region ids","["+C.kvGroups+"*M, "+A.sparse.topk+"]",1);
+  if(level==="dsa_indexer"){
+    node("t_x",1,0);
+    node("idx_q",0,1,"op"); node("idx_k",1,1,"op"); node("idx_z",2,1,"op");
+    node("idx_qnorm",0,2,"op"); node("idx_knorm",1,2,"op");
+    node("idx_w",0,3,"op"); node("summary",1,3,"op");
+    node("score",1,4,"op"); node("topk",1,5,"op"); node("t_idx",1,6);
     link("t_x","idx_q"); link("t_x","idx_k"); link("t_x","idx_z");
     link("idx_q","idx_qnorm"); link("idx_k","idx_knorm");
-    link("idx_knorm","summary"); link("idx_z","summary");
-    link("t_x","idx_w","branch");
+    link("idx_knorm","summary"); link("idx_z","summary"); link("t_x","idx_w","branch");
     link("idx_qnorm","score"); link("summary","score"); link("idx_w","score");
     link("score","topk"); link("topk","t_idx");
-    return {nodes,edges,rows:7,cols:SUBCOL};
+    return {nodes,edges,rows:7,cols};
   }
-  if(drill==="gate_o"){
-    tensor("t_o",0,"o · attention output","[M, "+C.heads/state.tp*C.headDim+"]",1);
-    op("gate_proj",2,0,"op"); op("gate_apply",1,1,"op"); op("o_proj",1,2,"op");
-    tensor("t_y",3,"y · local projection","[M, "+C.hidden+"]",1);
+  if(level==="gate_o"){
+    node("t_o",1,0); node("gate_proj",2,0,"op"); node("gate_apply",1,1,"op"); node("o_proj",1,2,"op"); node("t_y",1,3);
     link("t_o","gate_proj","branch"); link("t_o","gate_apply"); link("gate_proj","gate_apply","branch");
     link("gate_apply","o_proj"); link("o_proj","t_y");
-    return {nodes,edges,rows:4,cols:SUBCOL};
+    return {nodes,edges,rows:4,cols};
   }
-  tensor("t_x",0,"x · post-attention normed","[M, "+C.hidden+"]",1);
-  op("router",1,1,"op"); op("experts",1,2,"op"); op("shared",2,2,"op");
-  tensor("t_y",3,"routed + shared","[M, "+C.hidden+"]",1);
+  node("t_x",1,0); node("router",1,1,"op"); node("experts",1,2,"op"); node("shared",2,2,"op"); node("t_y",1,3);
   link("t_x","router"); link("router","experts"); link("t_x","shared","branch");
   link("experts","t_y"); link("shared","t_y","branch");
-  return {nodes,edges,rows:4,cols:SUBCOL};
+  return {nodes,edges,rows:4,cols};
 }
 
 

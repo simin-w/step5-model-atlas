@@ -28,7 +28,7 @@ const api=window.__atlas;
 if(!api) throw new Error("boot failed");
 for(const v of Object.keys(window.ZH.nav)){ api.setView(v); const n=walk(ids.view,[]).length;
   console.log("view",v.padEnd(10),"nodes",n); if(n<5) throw new Error("view too small: "+v); }
-for(const L of api.A.layers){ api.state.layer=L.idx; api.state.op=null; api.state.drill=null; api.setView("atlas"); }
+for(const L of api.A.layers){ api.state.layer=L.idx; api.state.op=null; api.state.stack=[]; api.setView("atlas"); }
 console.log("95 layers rendered");
 for(const tp of [1,4,8]){ api.state.tp=tp; api.state.layer=11; api.setView("atlas"); }
 api.state.tp=4;
@@ -43,7 +43,7 @@ for(const L of api.A.layers){ const ops=api.opsFor(L,4); const seen=new Map();
 console.log("tensor coverage: orphan",orphan,"double",dbl);
 if(orphan||dbl) throw new Error("coverage broken");
 console.log("RENDER OK");
-const SRC=["t_in","t_x","t_o","sub_in"], SINK=["t_out","t_y","t_idx","out_q","out_k","out_v","sub_out","mtp_head"];
+const SRC=["t_in","t_x","t_o","mtp_fuse"], SINK=["t_out","t_y","t_idx","out_q","out_k","out_v","sub_out","mtp_head"];
 function checkBoxes(t){ const m={}; t.nodes.forEach(n=>m[n.id]=window.__nodeBox(n,t.cols)); return m; }
 function segs(d){ const p=d.split(/[ML]/).filter(Boolean).map(s=>s.trim().split(",").map(Number)); const o=[]; for(let i=0;i<p.length-1;i++)o.push([p[i],p[i+1]]); return o; }
 function checkTopo(tag,t){
@@ -74,10 +74,11 @@ function checkTopo(tag,t){
 console.log("--- top level ---");
 for(const g of api.A.groups) checkTopo("group"+g.id, api.buildTopo(api.A.layers[g.rep],4,null));
 console.log("--- drill ---");
-for(const [d,li] of [["qkv_rope",3],["dsa_indexer",3],["gate_o",4],["moe_block",4]]){
-  api.state.layer=li; api.state.drill=d; api.state.op=null; api.setView("atlas");
+for(const [d,li] of [["attn_sub",3],["ffn_sub",4],["qkv_rope",3],["dsa_indexer",3],["gate_o",4],["moe_block",4]]){
+  api.state.layer=li; api.state.stack=[d]; api.state.op=null; api.setView("atlas");
   checkTopo(d, api.buildTopo(api.A.layers[li],4,d));
 }
-api.state.drill=null;
+api.state.stack=[];
 console.log("ALL CHECKS PASSED");
+
 

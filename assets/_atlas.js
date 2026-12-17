@@ -69,10 +69,10 @@ function renderRail(){
     top.appendChild(el("span","grow-n",g.count+" 层"));
     r.appendChild(top);
     r.appendChild(el("div","grow-s","rep L"+g.rep+" · "+g.tensors+"T · span "+g.rotarySpan+"/"+C.headDim));
-    r.onclick=()=>{ state.layer=g.rep; state.op=null; state.drill=null; renderAtlas(); };
+    r.onclick=()=>{ state.layer=g.rep; state.op=null; state.stack=[]; renderAtlas(); };
     if(on){ const mem=el("div","members");
       g.layers.forEach(i=>{ const c=el("span","mchip"+(i===state.layer?" on":""),String(i));
-        c.onclick=ev=>{ ev.stopPropagation(); state.layer=i; state.op=null; state.drill=null; renderAtlas(); }; mem.appendChild(c); });
+        c.onclick=ev=>{ ev.stopPropagation(); state.layer=i; state.op=null; state.stack=[]; renderAtlas(); }; mem.appendChild(c); });
       r.appendChild(mem); }
     list.appendChild(r);
   });
@@ -81,8 +81,10 @@ function renderRail(){
   return side;
 }
 const TYPELAB={tensor:"TENSOR",weight:"WEIGHT",op:"OP",comp:"点击展开",add:"",state:"STATE"};
+function level(){ return state.stack.length?state.stack[state.stack.length-1]:null; }
+function labelOf(id){ return (Z.ops[id]||{t:id}).t; }
 function renderGraph(L){
-  const g=buildTopo(L,state.tp,state.drill), cols=g.cols;
+  const lv=level(), g=buildTopo(L,state.tp,lv), cols=g.cols;
   const W=cols[cols.length-1].x+cols[cols.length-1].w+8, H=g.rows*ROW_H+8;
   const box=el("div","graph"); box.style.width=W+"px"; box.style.height=H+"px";
   const NS="http://www.w3.org/2000/svg";
@@ -110,38 +112,42 @@ function renderGraph(L){
   box.appendChild(svg);
   g.nodes.forEach(n=>{
     const b=nodeBox(n,cols);
-    const meta=Z.ops[n.id]||{t:n.title||n.id,d:""};
-    const d=el("div","gn "+n.type+" c-"+n.cat+(state.op===n.id||(n.parent&&state.op===n.parent)?" on":""));
+    const d=el("div","gn "+n.type+" c-"+n.cat+((state.op===n.id||(n.parent&&state.op===n.parent))?" on":""));
     d.style.left=b.x+"px"; d.style.top=b.y+"px"; d.style.width=b.w+"px"; d.style.height=b.h+"px";
     if(n.type==="add"){ d.textContent="+"; }
     else {
-      const lab = n.type==="op" ? ("OP · "+String(n.cat).toUpperCase()) : TYPELAB[n.type];
+      const lab=n.type==="op"?("OP · "+String(n.cat).toUpperCase()):TYPELAB[n.type];
       if(lab) d.appendChild(el("div","gn-lab",lab));
-      const title = (n.type==="tensor"||n.type==="weight") ? n.title : meta.t;
-      d.appendChild(el("div","gn-t",esc(title)));
-      const sub = n.type==="tensor" ? n.shape : (n.type==="weight" ? n.shape : (n.type==="comp" ? esc(n.io) : esc(n.io)));
-      if(sub) d.appendChild(el("div","gn-s",sub));
-      if(n.type==="comp"){ const x=el("span","gn-x","⊕"); d.appendChild(x); }
+      d.appendChild(el("div","gn-t",esc(n.type==="tensor"||n.type==="weight"?n.title:labelOf(n.id))));
+      const sub=n.type==="weight"?n.sym:(n.sym||n.io||"");
+      if(sub) d.appendChild(el("div","gn-s",esc(sub)));
+      if(n.type==="comp") d.appendChild(el("span","gn-x","⊕"));
     }
-    d.onclick=()=>{ if(n.type==="comp"){ state.drill=n.id; state.op=null; } else { state.op=n.parent||n.id; } renderAtlas(); };
+    d.onclick=()=>{ if(n.type==="comp"){ state.stack.push(n.id); state.op=null; state.detail=true; }
+      else { state.op=n.parent||n.id; state.detail=true; } renderAtlas(); };
     d.onmouseenter=ev=>showTip(n,ev); d.onmouseleave=hideTip;
     box.appendChild(d);
   });
   const wrap=el("div","card gwrap");
   const bar=el("div","crumb");
   const root=el("span","crumb-i","架构类 · "+Z.groupName(groupOf(L.idx)));
-  root.onclick=()=>{ state.drill=null; state.op=null; renderAtlas(); };
+  root.onclick=()=>{ state.stack=[]; state.op=null; renderAtlas(); };
   bar.appendChild(root);
-  if(state.drill){
+  state.stack.forEach((id,i)=>{
     bar.appendChild(el("span","crumb-sep","›"));
-    bar.appendChild(el("span","crumb-i on",(Z.ops[state.drill]||{t:state.drill}).t));
+    const c=el("span","crumb-i"+(i===state.stack.length-1?" on":""),labelOf(id));
+    c.onclick=()=>{ state.stack=state.stack.slice(0,i+1); state.op=null; renderAtlas(); };
+    bar.appendChild(c);
+  });
+  if(state.stack.length){
     const back=el("button","btn","← "+Z.ui.back);
-    back.onclick=()=>{ state.op=state.drill; state.drill=null; renderAtlas(); };
+    back.onclick=()=>{ state.op=state.stack.pop(); state.detail=true; renderAtlas(); };
     bar.appendChild(back);
   } else bar.appendChild(el("span","crumb-h",Z.ui.drillHint));
+  if(!state.detail){ const o=el("button","btn","显示详情"); o.onclick=()=>{ state.detail=true; renderAtlas(); }; bar.appendChild(o); }
   wrap.appendChild(bar);
   const lg=el("div","legend2");
-  [["tensor","TENSOR"],["weight","WEIGHT"],["op","OPERATOR"],["comp","可展开"],["residual","残差旁路"],["state","运行时状态"]].forEach(([k,t])=>{
+  [["tensor","TENSOR"],["weight","WEIGHT"],["op","OPERATOR"],["comp","可展开"],["residual","残差旁路"]].forEach(([k,t])=>{
     lg.appendChild(el("span",null,"<i class='lg2 "+k+"'></i>"+t));
   });
   wrap.appendChild(lg);
@@ -158,20 +164,23 @@ function bindCard(label,name,sym,act,from,extra){
   const c=el("div","bind");
   c.appendChild(el("div","bind-l",label));
   c.appendChild(el("div","bind-n",esc(name)));
-  const r1=el("div","bind-r"); r1.appendChild(el("span","bind-k","符号")); r1.appendChild(el("span","bind-v",esc(sym))); c.appendChild(r1);
-  const r2=el("div","bind-r"); r2.appendChild(el("span","bind-k","实际")); r2.appendChild(el("span","bind-v",esc(act))); c.appendChild(r2);
-  const r3=el("div","bind-f"); r3.appendChild(el("span","bind-k","来自")); r3.appendChild(el("span","",esc(from))); c.appendChild(r3);
+  [["符号",sym],["实际",act]].forEach(([k,v])=>{ const r=el("div","bind-r");
+    r.appendChild(el("span","bind-k",k)); r.appendChild(el("span","bind-v",esc(v))); c.appendChild(r); });
+  const f=el("div","bind-f"); f.appendChild(el("span","bind-k","来自")); f.appendChild(el("span","",esc(from))); c.appendChild(f);
   if(extra) c.appendChild(el("div","bind-f",esc(extra)));
   return c;
 }
 function renderDetail(L){
-  const topo=buildTopo(L,state.tp,state.drill);
+  const lv=level(), topo=buildTopo(L,state.tp,lv);
   const node=topo.nodes.find(n=>n.id===state.op)||topo.nodes.find(n=>n.type==="op")||topo.nodes[0];
-  const meta=Z.ops[node.id]||{t:node.title||node.id,d:""};
   const d=el("div","card detail");
   const head=el("div","det-h");
-  head.appendChild(el("div","det-b",(state.drill?(Z.ops[state.drill]||{}).t+" › ":"")+"L"+L.idx+" · "+String(node.cat).toUpperCase()));
-  head.appendChild(el("h3",null,node.type==="tensor"?node.title:meta.t));
+  const trail=state.stack.map(labelOf).join(" › ");
+  head.appendChild(el("div","det-b","L"+L.idx+" · "+String(node.cat).toUpperCase()+(trail?" · "+trail:"")));
+  const close=el("div","det-x","×"); close.title="关闭详情";
+  close.onclick=()=>{ state.detail=false; state.op=null; renderAtlas(); };
+  head.appendChild(close);
+  head.appendChild(el("h3",null,node.type==="tensor"?node.title:labelOf(node.id)));
   d.appendChild(head);
   const tabs=el("div","dtabs");
   [["io","I/O + 权重"],["math","公式"],["code","代码"]].forEach(([k,t])=>{
@@ -185,24 +194,24 @@ function renderDetail(L){
     const ins=topo.edges.filter(e=>e.b===node.id);
     body.appendChild(el("div","bh","INPUT BINDINGS · "+(ins.length+ts.length)+" 路输入"));
     ins.forEach(e=>{ const s=topo.nodes.find(n=>n.id===e.a); if(!s) return;
-      const nm=s.type==="tensor"?s.title:((Z.ops[s.id]||{t:s.id}).t);
-      body.appendChild(bindCard(e.kind==="residual"?"残差旁路":(e.kind==="weight"?"权重支路":"上游张量"),nm,s.io||s.shape||"-",s.io||s.shape||"-",e.kind==="residual"?"本层输入的残差流":"图中紧邻的上游节点"));
+      const nm=s.type==="tensor"?s.title:labelOf(s.id);
+      body.appendChild(bindCard(e.kind==="residual"?"残差旁路":(e.kind==="weight"?"权重支路":"上游张量"),nm,s.sym||"-",s.act||s.sym||"-",
+        e.kind==="residual"?"本层输入的残差流":"图中紧邻的上游节点"));
     });
-    ts.forEach(t=>{
-      body.appendChild(bindCard("权重输入",t.name,t.dtype+" · ["+symShape(t).join(", ")+"]",t.dtype+" · "+shp(t.shape),
-        t.src==="header"?("checkpoint · "+t.file):"按已验证模板推导",fmt(prod(t.shape))+" parameters"));
-    });
+    ts.forEach(t=>body.appendChild(bindCard("权重输入",t.name,t.dtype+" · ["+symShape(t).join(", ")+"]",t.dtype+" · "+shp(t.shape),
+      t.src==="header"?("checkpoint · "+t.file):"按已验证模板推导",fmt(prod(t.shape))+" parameters")));
     if(!ins.length&&!ts.length) body.appendChild(el("div","src","— 无输入绑定 —"));
     const outs=topo.edges.filter(e=>e.a===node.id);
     body.appendChild(el("div","bh","OUTPUT BINDING · "+Math.max(1,outs.length)+" 路产物"));
-    if(outs.length){ outs.forEach(e=>{ const s=topo.nodes.find(n=>n.id===e.b); if(!s) return;
-      const nm=s.type==="tensor"?s.title:((Z.ops[s.id]||{t:s.id}).t);
-      body.appendChild(bindCard("计算产物",nm,node.io||"-",node.io||"-","流向下游节点")); }); }
-    else body.appendChild(bindCard("计算产物",meta.t,node.io||"-",node.io||"-","本层输出"));
+    if(outs.length) outs.forEach(e=>{ const s=topo.nodes.find(n=>n.id===e.b); if(!s) return;
+      body.appendChild(bindCard("计算产物",s.type==="tensor"?s.title:labelOf(s.id),node.sym||"-",node.act||node.sym||"-","流向下游节点")); });
+    else body.appendChild(bindCard("计算产物",labelOf(node.id),node.sym||"-",node.act||node.sym||"-","本层输出"));
   } else if(state.tab==="math"){
     body.appendChild(el("div","bh","数学定义"));
     body.appendChild(el("div","math",esc(node.f||"—")));
-    body.appendChild(el("div","op-d",meta.d||""));
+    body.appendChild(el("div","op-d",(Z.ops[node.id]||{}).d||""));
+    if(node.sym){ body.appendChild(el("div","bh","形状"));
+      body.appendChild(bindCard("符号 / 实际",labelOf(node.id),node.sym,node.act||node.sym,"B=batch, S=序列长度, H=hidden")); }
     body.appendChild(el("div","bh","本层参数"));
     const rows=[["层类型",Z.kinds[L.kind]],["注意力",Z.attnKind[L.attn]],["RoPE 跨度",L.rotarySpan+" / "+C.headDim],["rope theta",String(L.ropeTheta)]];
     if(L.window) rows.push(["滑动窗口",String(L.window)]);
@@ -214,12 +223,10 @@ function renderDetail(L){
     if(node.va) body.appendChild(el("div","kv")).appendChild(el("div","nm","vllm-ascend: "+esc(node.va)));
     const snips=codeFor(node.id);
     if(!snips.length) body.appendChild(el("div","src","— 该节点暂无代码片段 —"));
-    snips.forEach(s=>{
-      const box=el("div","codebox"); const hd=el("div","code-h");
+    snips.forEach(s=>{ const box=el("div","codebox"); const hd=el("div","code-h");
       hd.appendChild(el("span","cbadge "+(s.src==="reference"?"ref":"va"),s.src==="reference"?Z.ui.codeRef:Z.ui.codeVa));
       hd.appendChild(el("span","code-p",esc(s.path)+":"+s.a+"-"+s.b));
-      box.appendChild(hd); box.appendChild(el("pre","code",esc(s.code))); body.appendChild(box);
-    });
+      box.appendChild(hd); box.appendChild(el("pre","code",esc(s.code))); body.appendChild(box); });
   }
   d.appendChild(body);
   return d;
@@ -227,7 +234,7 @@ function renderDetail(L){
 function renderAtlas(){
   const L=A.layers[state.layer], g=groupOf(state.layer);
   const v=$("#view"); v.innerHTML="";
-  const grid=el("div","grid");
+  const grid=el("div","grid"+(state.detail?"":" nodetail"));
   grid.appendChild(renderRail());
   const mid=el("div","");
   const head=el("div","lhead");
@@ -241,7 +248,8 @@ function renderAtlas(){
   mid.appendChild(head);
   mid.appendChild(renderGraph(L));
   grid.appendChild(mid);
-  grid.appendChild(renderDetail(L));
+  if(state.detail) grid.appendChild(renderDetail(L));
   v.appendChild(grid);
 }
+
 
