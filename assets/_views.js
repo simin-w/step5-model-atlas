@@ -1,4 +1,13 @@
-﻿function sec(title, node){ const s=el("div","sec"); s.appendChild(el("h3",null,title)); s.appendChild(node); return s; }
+function layerStats(){
+  const main=A.layers.filter(l=>l.idx<C.layers), mtp=A.layers.filter(l=>l.idx>=C.layers);
+  const s=main.filter(l=>l.attn==="sliding_attention").length;
+  const f=main.filter(l=>l.attn==="full_attention").length;
+  const ms=mtp.filter(l=>l.attn==="sliding_attention").length;
+  const kvPerTok=2*C.kvGroups*C.headDim*2;
+  return {slide:s, full:f, mtpSlide:ms, allSlide:s+ms,
+    slideMiB:((s+ms)*C.window*kvPerTok/1048576),
+    fullGiB:(f*kvPerTok*C.ctx/1073741824)};
+}function sec(title, node){ const s=el("div","sec"); s.appendChild(el("h3",null,title)); s.appendChild(node); return s; }
 function tbl(head, rows){
   const t=el("table"); const thead=el("tr"); head.forEach(h=>thead.appendChild(el("th",null,h))); t.appendChild(thead);
   rows.forEach(r=>{ const tr=el("tr"); r.forEach(c=>tr.appendChild(el("td","mono",c))); t.appendChild(tr); });
@@ -7,13 +16,13 @@ function tbl(head, rows){
 function viewOverview(){
   const v=el("div","");
   const st=el("div","stats");
-  [["601 B","总参数"],["26.6 B","每 token 激活"],["1 M","上下文窗口"],["92 + 3","主干层 + MTP"],["352 / 8","专家总数 / 激活"],["23 / 72","稀疏层 / 滑窗层"]].forEach(([a,b])=>{
+  [["601 B","总参数"],["26.6 B","每 token 激活"],["1 M","上下文窗口"],["92 + 3","主干层 + MTP"],["352 / 8","专家总数 / 激活"],["23 / 69","稀疏层 / 滑窗层（主干）"]].forEach(([a,b])=>{
     const c=el("div","stat"); c.appendChild(el("div","v",a)); c.appendChild(el("div","l",b)); st.appendChild(c);
   });
   v.appendChild(st);
   v.appendChild(el("div","note",""));
   const intro=el("div","card pad");
-  intro.innerHTML = "<p style='margin:0 0 8px'>Step-5-Preview 是阶跃星辰的稀疏 MoE 多模态模型。主干 92 层里，第 3~90 层是 MoE，第 0~2 与 91 层是稠密 FFN；注意力按 <code>sssF</code> 周期排布，72 层固定滑窗、23 层 DSA 稀疏检索。另有 3 层 MTP 用于投机解码。</p>"
+  intro.innerHTML = "<p style='margin:0 0 8px'>Step-5-Preview 是阶跃星辰的稀疏 MoE 多模态模型。主干 92 层里，第 3~90 层是 MoE，第 0~2 与 91 层是稠密 FFN；注意力按 <code>sssF</code> 周期排布，69 层固定滑窗、23 层 DSA 稀疏检索。另有 3 层 MTP 用于投机解码，它们也是滑窗，因此全模型 95 层共 72 层滑窗。</p>"
     + "<p style='margin:0;color:var(--dim)'>本站的每一个形状、键名、dtype 都来自实测：官方 checkpoint 的 <code>config.json</code>、<code>model.safetensors.index.json</code>，以及各分片 safetensors 头部。标注<span class='pill gr'>实测</span>的层，其全部张量形状均直接读自权重文件；其余层按已验证模板推导。</p>";
   v.appendChild(sec("模型形态", intro));
   v.appendChild(sec("关键配置", tbl(["项","值"],[
@@ -29,7 +38,7 @@ function viewOverview(){
 }
 function viewAttention(){
   const v=el("div",""); const f=el("div","flow");
-  const a=el("div","fbox"); a.innerHTML="<h4>滑动窗口层 · 72 层</h4><p>每个 query 只回看 512 个 token。KV 用环形缓冲，占用与上下文长度无关，约 108 MiB/请求。位置编码转全部 192 维，theta=1e4。</p>";
+  const a=el("div","fbox"); a.innerHTML="<h4>滑动窗口层 · 主干 69 层（+3 MTP）</h4><p>每个 query 只回看 512 个 token。KV 用环形缓冲，占用与上下文长度无关，72 层合计约 "+layerStats().slideMiB.toFixed(0)+" MiB/请求。位置编码转全部 192 维，theta=1e4。</p>";
   const b=el("div","fbox"); b.innerHTML="<h4>DSA 稀疏层 · 23 层</h4><p>先用索引器给历史区域打分，选 top-512 个区域（每区 8 token），最多访问约 4104 个 token。只转前 64 维 RoPE，theta=1e7。KV 仍需全长保存。</p>";
   f.appendChild(a); f.appendChild(b); v.appendChild(sec("两条注意力路径",f));
   const s=A.sparse;
@@ -85,14 +94,14 @@ function viewMoE(){
 function viewVision(){
   const v=el("div",""); const vc=A.vision, it=A.imageTokens;
   v.appendChild(sec("视觉塔配置", tbl(["项","值"],[
-    ["model_type",vc.model_type],["layers",vc.layers],["width",vc.width],["heads",vc.heads],
+    ["model_type",vc.model_type],["layers",vc.layers],["width",vc.width],["heads",vc.heads],["head_dim",vc.width/vc.heads],
     ["patch_size",vc.patch_size],["image_size",vc.image_size],["hidden_act",vc.hidden_act],
     ["layer scale init",vc.ls_init_value],["cls token",String(vc.use_cls_token)],["ln_post",String(vc.use_ln_post)],
     ["grid",(vc.image_size/vc.patch_size)+" x "+(vc.image_size/vc.patch_size)],
     ["overview tokens",it.overview],["crop tokens (504px)",it.crop]
   ])));
   const f=el("div","flow");
-  [["conv1","3 -> 1536, kernel 14, stride 14"],["47 x block","LN + MHSA + LN + MLP(8960), LayerScale, 2D RoPE + abs posemb"],
+  [["conv1","3 -> 1536, kernel 14, stride 14"],["47 x block","LN -> MHSA (QKV 融合 in_proj [3W,W]) -> LN -> MLP(8960); LayerScale, 2D RoPE + abs posemb"],
    ["downsampler1","Conv2d 1536 -> 3072, k3 s2"],["downsampler2","Conv2d 3072 -> 6144, k3 s2"],
    ["projector","Linear 6144 -> 4096"]].forEach(([t,d])=>{
     const b=el("div","fbox"); b.innerHTML="<h4>"+t+"</h4><p>"+d+"</p>"; f.appendChild(b); });
@@ -101,8 +110,12 @@ function viewVision(){
   const show=A.visionTensors.filter(t=>!/resblocks\.(?!0\.)\d+\./.test(t.name));
   show.forEach(t=>{ const r=el("div","kv"); const l=el("div",""); l.appendChild(el("div","nm",esc(t.name))); r.appendChild(l);
     const rr=el("div",""); rr.style.textAlign="right"; rr.appendChild(el("div","sp",shp(t.shape))); rr.appendChild(el("span","dt "+t.dtype,t.dtype)); r.appendChild(rr); box.appendChild(r); });
-  box.appendChild(el("div","note","共 "+A.visionTensors.length+" 个张量，此处只显示第 0 个 block 与塔级权重；全部为 BF16。"));
+  box.appendChild(el("div","note","共 "+A.visionTensors.length+" 个张量；此处显示第 0 个 block 的 14 个与塔级 9 个，合计 23；全部 BF16。"));
   v.appendChild(sec("权重（节选）",box));
+  const nam=el("div","card pad");
+  nam.innerHTML="<p style='margin:0 0 8px'>视觉塔用 PyTorch <code>nn.MultiheadAttention</code> 的<b>融合 QKV</b>：<code>in_proj_weight [4608, 1536]</code>，4608 = 3 x 1536，就是 Q/K/V 三份拼在一起。与文本塔的独立 <code>q_proj / k_proj / v_proj</code> 只是打包方式不同，都是 MHSA，不存在矛盾。</p>"
+    +"<p style='margin:0;color:var(--dim)'>但上游确实有命名不一致：官方 <code>config.json</code> 的量化排除表写的是 <code>attn.q_proj / k_proj / v_proj / qkv_proj</code> 和 <code>mlp.fc1 / fc2</code>，实际权重里这些键<b>一个都不存在</b>，真名是 <code>attn.in_proj_weight</code> 与 <code>mlp.c_fc / c_proj</code>。加载器必须以权重键为准。</p>";
+  v.appendChild(sec("命名对照（实测）",nam));
   return v;
 }
 function viewQuant(){
@@ -161,3 +174,4 @@ function viewQuant(){
   v.appendChild(sec("数据来源",prov));
   return v;
 }
+
