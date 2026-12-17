@@ -5,7 +5,7 @@ const el = (tag,cls,html)=>{const n=document.createElement(tag); if(cls)n.classN
 const esc = s => String(s).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
 const fmt = n => n.toLocaleString("en-US");
 const shp = a => "[" + a.join(", ") + "]";
-const state = { view:"atlas", layer:3, op:null, tp:4, filter:"all", q:"", stack:[], tab:"io", detail:true };
+const state = { view:"atlas", layer:3, op:null, tp:4, q:"", stack:[], tab:"io", detail:true };
 function local(tp){
   const qh=C.heads/tp, kvh=Math.max(1,C.kvGroups/tp), ih=Math.max(1,C.experts/tp);
   return { qh,kvh,q:qh*C.headDim,kv:kvh*C.headDim,g:qh,idx:Math.max(1,16/tp),experts:ih,inter:C.inter/tp };
@@ -41,7 +41,6 @@ const REF = {
   topk:"inference/kernel.py:852 region_topk_pack",
   sparse_attn:"inference/kernel.py:1673 sparse_attention_decode",
   sliding_attn:"inference/model.py:1741 _sliding_attention",
-  kv_cache:"inference/model.py:1018 Step5Cache",
   gate_proj:"inference/model.py:1627 _gate_and_project",
   gate_apply:"inference/model.py:1627 _gate_and_project",
   o_proj:"inference/model.py:1627 _gate_and_project",
@@ -67,7 +66,7 @@ const VA = {
   summary:"ops/triton/step5/summary_update.py", score:"models/step5/ops/indexer_region_score.py",
   topk:"models/step5/ops/indexer_region_score.py",
   sparse_attn:"models/step5/ops/generic_block_sparse_attention.py",
-  sliding_attn:"attention/flash_attention_v3.py", kv_cache:"models/step5/cache_config.py",
+  sliding_attn:"attention/flash_attention_v3.py",
   gate_proj:"ops/triton/step5/gated_scale.py", gate_apply:"ops/triton/step5/gated_scale.py",
   o_proj:"ops/triton/step5/gated_scale.py", router:"models/step5/model.py:859 AscendStep5MoE",
   experts:"models/step5/model.py:859 AscendStep5MoE", shared:"models/step5/model.py:859",
@@ -176,8 +175,8 @@ function opsFor(L,tp,level){ const D=leafDefs(L,tp); return levelIds(L,level).ma
 function tensorsFor(L,op){ return L.tensors.filter(t=>(op.keys||[]).some(re=>re.test(t.name))); }
 const TOPCOL=[{x:0,w:40},{x:74,w:320},{x:426,w:210},{x:668,w:230}];
 const SUBCOL=[{x:0,w:236},{x:266,w:236},{x:532,w:236}];
-const ROW_H=92;
-const HGT={tensor:60,weight:68,op:66,comp:70,add:40,state:60};
+const ROW_H=104;
+const HGT={tensor:78,weight:74,op:70,comp:74,add:40,state:70};
 function shortKey(names){
   if(!names.length) return "";
   const s=names[0].replace(/^model\.layers\.\d+\./,"").replace(/\.weight$/,"");
@@ -264,6 +263,8 @@ function buildTopo(L,tp,level){
   link("experts","t_y"); link("shared","t_y","branch");
   return {nodes,edges,rows:4,cols};
 }
+
+
 
 
 

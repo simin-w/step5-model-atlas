@@ -69,13 +69,16 @@ RULES = [
     (r"shared_head\.output\.weight$", "BF16", [V, H]),
 ]
 
+def scale_key(li):
+    return "model.layers.%d.moe.gate_proj.weight_scale_inv" % li
+
 def resolve(name, li):
     if name in headers:
         h = headers[name]
         return {"name": name, "dtype": h["dtype"], "shape": h["shape"], "src": "header", "file": h["file"]}
     for pat, dt, shp in RULES:
         if re.search(pat, name):
-            if dt == "FP8" and li >= 88:
+            if dt == "FP8" and scale_key(li) not in wmap:
                 dt = "BF16"
             return {"name": name, "dtype": dt, "shape": shp, "src": "derived"}
     return {"name": name, "dtype": "?", "shape": [], "src": "unknown"}
@@ -99,7 +102,7 @@ for li in range(NL + MTP):
         kind = "dense"
     tensors = [resolve(n, li) for n in names]
     verified = all(t["src"] == "header" for t in tensors) and len(tensors) > 0
-    expert_dtype = "BF16" if li >= 88 else "FP8"
+    expert_dtype = ("FP8" if scale_key(li) in wmap else "BF16")
     layers.append({
         "idx": li, "kind": kind, "attn": attn, "moe": is_moe,
         "sparse": attn == "full_attention" and li < NL,
@@ -121,24 +124,6 @@ for name in ["model.embed_tokens.weight", "lm_head.weight", "model.norm.weight"]
         h = headers[name]
         top.append({"name": name, "dtype": h["dtype"], "shape": h["shape"]})
 
-glm = load("glm5_config.json")
-compare = {
-    "step5": {
-        "attn": "GQA 64Q / 4KV, head_dim 192", "layers": NL, "hidden": H,
-        "indexer": "16 heads x 256 (proxy_dim), + z projection", "topk": "512 regions x 8 tokens",
-        "sparseLayers": sum(1 for t in TYPES[:NL] if t == "full_attention"),
-        "slidingLayers": sum(1 for t in TYPES[:NL] if t == "sliding_attention"),
-        "experts": E, "expertInner": EI, "mtp": MTP, "ctx": txt["max_position_embeddings"], "vocab": V,
-    },
-    "glm5": {
-        "attn": "MLA, kv_lora_rank 512, qk 256 / v 256", "layers": glm["num_hidden_layers"], "hidden": glm["hidden_size"],
-        "indexer": "%d heads x %d" % (glm["index_n_heads"], glm["index_head_dim"]), "topk": "%d tokens" % glm["index_topk"],
-        "sparseLayers": glm["num_hidden_layers"], "slidingLayers": 0,
-        "experts": glm["n_routed_experts"], "expertInner": glm["moe_intermediate_size"],
-        "mtp": glm["num_nextn_predict_layers"], "ctx": glm["max_position_embeddings"], "vocab": glm["vocab_size"],
-    },
-}
-
 asc = load("ascend_quant_model_description.json")
 quant = {"fp8Layers": [], "bf16ExpertLayers": [], "ascendTarget": "W8A8_MXFP8"}
 for li in range(NL):
@@ -148,8 +133,11 @@ for li in range(NL):
             quant["fp8Layers"].append(li)
         else:
             quant["bf16ExpertLayers"].append(li)
-quant["ascendFloat"] = sum(1 for v in asc.values() if v == "FLOAT")
-quant["ascendMxfp8"] = sum(1 for v in asc.values() if v == "W8A8_MXFP8")
+quant["ascendFloat"] = sum(1 for k, v in asc.items() if v == "FLOAT" and k != "model_quant_type")
+quant["ascendMxfp8"] = sum(1 for k, v in asc.items() if v == "W8A8_MXFP8" and k != "model_quant_type")
+quant["ascendMxfp8Weights"] = sum(1 for k, v in asc.items() if v == "W8A8_MXFP8" and k.endswith(".weight"))
+quant["ascendMxfp8Scales"] = sum(1 for k, v in asc.items() if v == "W8A8_MXFP8" and k.endswith("weight_scale"))
+quant["officialScaleTensors"] = sum(1 for k in wmap if k.endswith("weight_scale_inv"))
 
 groups = []
 gmap = {}
@@ -166,6 +154,30 @@ for g in groups:
     g["count"] = len(g["layers"])
     g["tensors"] = len(by_layer.get(g["rep"], []))
 
+quant["ascendFp8Layers"] = []
+quant["ascendBf16ExpertLayers"] = []
+quant["ascendPerLayer"] = {}
+for li in range(NL):
+    if li not in MOE:
+        continue
+    k = "model.layers.%d.moe.gate_proj.weight" % li
+    v = asc.get(k, "?")
+    quant["ascendPerLayer"][str(li)] = v
+    if v == "W8A8_MXFP8":
+        quant["ascendFp8Layers"].append(li)
+    else:
+        quant["ascendBf16ExpertLayers"].append(li)
+
+def rng(xs):
+    if not xs:
+        return "-"
+    return str(xs[0]) + "~" + str(xs[-1]) if len(xs) > 1 else str(xs[0])
+
+quant["officialRange"] = rng(quant["fp8Layers"])
+quant["ascendRange"] = rng(quant["ascendFp8Layers"])
+quant["officialBf16"] = quant["bf16ExpertLayers"]
+quant["ascendBf16"] = quant["ascendBf16ExpertLayers"]
+quant["sameRange"] = quant["fp8Layers"] == quant["ascendFp8Layers"]
 payload = {
     "meta": {
         "model": "Step-5-Preview", "arch": cfg["architectures"][0], "modelType": cfg["model_type"],
@@ -173,7 +185,7 @@ payload = {
         "tensorCount": len(wmap), "headerTensors": len(headers),
         "sources": ["modelscope: stepfun-ai/Step-5-Preview (config + index + safetensors headers)",
                      "modelscope: Eco-Tech/Step-5-Preview-w8a8-mxfp8",
-                     "modelscope: ZhipuAI/GLM-5", "inference/model.py + kernel.py"],
+                     "inference/model.py + kernel.py"],
     },
     "cfg": {
         "hidden": H, "heads": NQ, "kvGroups": NKV, "headDim": HD, "inter": INTER,
@@ -188,7 +200,6 @@ payload = {
     "topTensors": top,
     "layers": layers, "groups": groups,
     "quant": quant,
-    "compare": compare,
     "imageTokens": {"overview": cfg["image_token_len"], "crop": cfg["patch_token_len"],
                      "imageSize": cfg["vision_config"]["image_size"], "patch": cfg["vision_config"]["patch_size"]},
 }
@@ -202,6 +213,10 @@ print("layers", len(layers), "tensors", len(wmap), "header", len(headers))
 print("verified layers", sum(1 for l in layers if l["verified"]))
 print("fp8", len(quant["fp8Layers"]), "bf16 experts", quant["bf16ExpertLayers"])
 print("vision tensors", len(vision))
+
+
+
+
 
 
 

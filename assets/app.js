@@ -5,7 +5,7 @@ const el = (tag,cls,html)=>{const n=document.createElement(tag); if(cls)n.classN
 const esc = s => String(s).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
 const fmt = n => n.toLocaleString("en-US");
 const shp = a => "[" + a.join(", ") + "]";
-const state = { view:"atlas", layer:3, op:null, tp:4, filter:"all", q:"", stack:[], tab:"io", detail:true };
+const state = { view:"atlas", layer:3, op:null, tp:4, q:"", stack:[], tab:"io", detail:true };
 function local(tp){
   const qh=C.heads/tp, kvh=Math.max(1,C.kvGroups/tp), ih=Math.max(1,C.experts/tp);
   return { qh,kvh,q:qh*C.headDim,kv:kvh*C.headDim,g:qh,idx:Math.max(1,16/tp),experts:ih,inter:C.inter/tp };
@@ -41,7 +41,6 @@ const REF = {
   topk:"inference/kernel.py:852 region_topk_pack",
   sparse_attn:"inference/kernel.py:1673 sparse_attention_decode",
   sliding_attn:"inference/model.py:1741 _sliding_attention",
-  kv_cache:"inference/model.py:1018 Step5Cache",
   gate_proj:"inference/model.py:1627 _gate_and_project",
   gate_apply:"inference/model.py:1627 _gate_and_project",
   o_proj:"inference/model.py:1627 _gate_and_project",
@@ -67,7 +66,7 @@ const VA = {
   summary:"ops/triton/step5/summary_update.py", score:"models/step5/ops/indexer_region_score.py",
   topk:"models/step5/ops/indexer_region_score.py",
   sparse_attn:"models/step5/ops/generic_block_sparse_attention.py",
-  sliding_attn:"attention/flash_attention_v3.py", kv_cache:"models/step5/cache_config.py",
+  sliding_attn:"attention/flash_attention_v3.py",
   gate_proj:"ops/triton/step5/gated_scale.py", gate_apply:"ops/triton/step5/gated_scale.py",
   o_proj:"ops/triton/step5/gated_scale.py", router:"models/step5/model.py:859 AscendStep5MoE",
   experts:"models/step5/model.py:859 AscendStep5MoE", shared:"models/step5/model.py:859",
@@ -176,8 +175,8 @@ function opsFor(L,tp,level){ const D=leafDefs(L,tp); return levelIds(L,level).ma
 function tensorsFor(L,op){ return L.tensors.filter(t=>(op.keys||[]).some(re=>re.test(t.name))); }
 const TOPCOL=[{x:0,w:40},{x:74,w:320},{x:426,w:210},{x:668,w:230}];
 const SUBCOL=[{x:0,w:236},{x:266,w:236},{x:532,w:236}];
-const ROW_H=92;
-const HGT={tensor:60,weight:68,op:66,comp:70,add:40,state:60};
+const ROW_H=104;
+const HGT={tensor:78,weight:74,op:70,comp:74,add:40,state:70};
 function shortKey(names){
   if(!names.length) return "";
   const s=names[0].replace(/^model\.layers\.\d+\./,"").replace(/\.weight$/,"");
@@ -264,6 +263,8 @@ function buildTopo(L,tp,level){
   link("experts","t_y"); link("shared","t_y","branch");
   return {nodes,edges,rows:4,cols};
 }
+
+
 
 
 
@@ -632,83 +633,63 @@ function viewVision(){
   return v;
 }
 function viewQuant(){
+  const q=A.quant, src=state.quantSrc||"official";
   const v=el("div","");
+  const sw=el("div","qsrc");
+  [["official","官方 FP8 checkpoint"],["ascend","昇腾 W8A8-MXFP8"]].forEach(([k,t])=>{
+    const b=el("div","qbtn"+(src===k?" on":""),t);
+    b.onclick=()=>{ state.quantSrc=k; setView("quant"); }; sw.appendChild(b);
+  });
+  sw.appendChild(el("span","qhint",src==="official"?"依据：weight_scale_inv 是否存在":"依据：quant_model_description.json 逐张量标注"));
+  v.appendChild(sw);
   const box=el("div","card pad");
   const heat=el("div","heat");
   A.layers.forEach(L=>{
-    let cls="dense", tip="dense FFN";
-    if(L.kind==="mtp"){cls="mtp";tip="MTP";}
-    else if(L.moe){ cls = L.expertDtype==="FP8"?"fp8":"bf16"; tip="experts "+L.expertDtype; }
+    let cls="dense", tip="稠密 FFN 层（无路由专家）";
+    if(L.kind==="mtp"){ cls="mtp"; tip="MTP 层"; }
+    else if(L.moe){
+      const isQ = src==="official" ? q.fp8Layers.includes(L.idx) : q.ascendFp8Layers.includes(L.idx);
+      cls = isQ?"fp8":"bf16";
+      tip = "路由专家 "+(isQ?(src==="official"?"FP8 e4m3":"W8A8 MXFP8"):"BF16 未量化");
+    }
     const c=el("div","hc "+cls,String(L.idx)); c.title="layer "+L.idx+" · "+tip;
-    c.onclick=()=>{ state.layer=L.idx; state.op=null; setView("atlas"); };
+    c.onclick=()=>{ state.layer=L.idx; state.op=null; state.stack=[]; setView("atlas"); };
     heat.appendChild(c);
   });
   box.appendChild(heat);
   const lg=el("div","legend");
-  [["fp8","专家 FP8 (e4m3, 128x128 block)"],["bf16","专家 BF16"],["dense","稠密 FFN 层"],["mtp","MTP 层"]].forEach(([c,t])=>{
-    const s=el("span",null,"<i class='hc "+c+"' style='display:inline-block'></i>"+t); lg.appendChild(s); });
+  [["fp8",src==="official"?"专家 FP8 e4m3":"专家 W8A8 MXFP8"],["bf16","专家 BF16（未量化）"],["dense","稠密 FFN 层"],["mtp","MTP 层"]].forEach(([c,t])=>{
+    lg.appendChild(el("span",null,"<i class='hc "+c+"' style='display:inline-block'></i>"+t)); });
   box.appendChild(lg);
-  box.appendChild(el("div","note","点击方块跳转到该层的算子图谱。"));
+  box.appendChild(el("div","note","点击方块跳转到该层的算子图谱。颜色完全由权重文件推导，不是按层号写死。"));
   v.appendChild(sec("逐层精度地图",box));
-  v.appendChild(sec("量化范围", tbl(["模块","精度"],[
-    ["routed experts 第 "+A.quant.fp8Layers[0]+"~"+A.quant.fp8Layers[A.quant.fp8Layers.length-1]+" 层","FP8 E4M3 + 128x128 block scale"],
-    ["routed experts 第 "+A.quant.bf16ExpertLayers.join(", ")+" 层","BF16（未量化）"],
-    ["注意力 / 共享专家 / 稠密 FFN / embed / lm_head","BF16"],
-    ["norm 权重 / router / scale","FP32"],["残差流","FP32"],["视觉塔","BF16"]
+  v.appendChild(sec("两个 checkpoint 对照", tbl(["项","官方 FP8","昇腾 W8A8-MXFP8"],[
+    ["量化层范围",q.officialRange,q.ascendRange],
+    ["量化层数",q.fp8Layers.length,q.ascendFp8Layers.length],
+    ["未量化专家层",q.officialBf16.join(", "),q.ascendBf16.join(", ")],
+    ["scale 字段","weight_scale_inv","weight_scale"],
+    ["scale 张量数",q.officialScaleTensors,q.ascendMxfp8Scales],
+    ["block 粒度","128 x 128","32 元素 (MX)"],
+    ["标注为量化的张量",q.officialScaleTensors*2,q.ascendMxfp8],
+    ["标注为 FLOAT 的张量","—",q.ascendFloat]
   ])));
-  v.appendChild(sec("昇腾适配版对照", tbl(["项","官方 FP8","昇腾 W8A8-MXFP8"],[
-    ["scale 字段","weight_scale_inv","weight_scale"],["block 粒度","128 x 128","32 元素 (MX)"],
-    ["量化层","3~87","3~87（相同）"],["标注 FLOAT 的张量","—",A.quant.ascendFloat],
-    ["标注 W8A8_MXFP8","—",A.quant.ascendMxfp8]
-  ])));
-  return v;
-}
-function viewCompare(){
-  const s=A.compare.step5, g=A.compare.glm5;
-  const rows=[["注意力底座",s.attn,g.attn],["层数",s.layers,g.layers],["hidden",s.hidden,g.hidden],
-    ["索引器",s.indexer,g.indexer],["选择粒度",s.topk,g.topk],["稀疏层数",s.sparseLayers,g.sparseLayers],
-    ["滑窗层数",s.slidingLayers,g.slidingLayers],["专家数",s.experts,g.experts],["专家隐层",s.expertInner,g.expertInner],
-    ["MTP 层",s.mtp,g.mtp],["上下文",fmt(s.ctx),fmt(g.ctx)],["词表",fmt(s.vocab),fmt(g.vocab)]];
-  const v=el("div","");
-  v.appendChild(sec("Step-5-Preview vs GLM-5", tbl(["维度","Step-5-Preview","GLM-5"],rows)));
-  const n=el("div","card pad");
-  n.innerHTML="<p style='margin:0 0 8px'>两者都叫 DSA，但底座不同：GLM-5 是 MLA（KV 压成 512 维 latent），Step-5 是 GQA（4 组 x 192 显式 KV）。</p>"
-   +"<p style='margin:0 0 8px'>索引器输入源也不同：GLM-5 的 wq_b 从 q 的低秩 latent(2048) 投影，Step-5 从 hidden(4096) 直接投影，并且多一个 z 投影用于区域压缩。</p>"
-   +"<p style='margin:0;color:var(--dim)'>覆盖面相反：GLM-5 全部 78 层稀疏；Step-5 只有 23 层稀疏，其余 72 层退化为固定窗口。因此两者的 DSA 算子不能互相复用。</p>";
-  v.appendChild(sec("本质差异",n));
-  return v;
-}
-function viewDeploy(){
-  const v=el("div","");
-  v.appendChild(sec("已验证配置（vllm-ascend 官方文档）", tbl(["项","值"],[
-    ["支持版本","vLLM Ascend v0.34.0rc1+"],["硬件","950DT，96GB x 8 / 节点（A3 不支持）"],
-    ["权重","Eco-Tech/Step-5-Preview-w8a8-mxfp8"],["共置部署","2 节点 DP4 / TP4 / EP16，1M 上下文"],
-    ["PD 分离","6 节点：P DP1/TP4/PP4+EP16，D DP8/TP4+EP32"],["PP 层切分","24,25,25,18（合计 92）"],
-    ["投机解码",'--speculative-config {"num_speculative_tokens":3,"method":"mtp"}'],
-    ["KV dtype","默认 BF16（未开 fp8 KV）"],["图模式","FULL_DECODE_ONLY"],
-    ["解析器","--tool-call-parser step5 --reasoning-parser step5"]
-  ])));
-  v.appendChild(sec("精度基线", tbl(["数据集","分数"],[["GPQA Diamond","93.43"],["MMMU-Pro","76.13"],["DeepSWE","67.26"]])));
-  const n=el("div","card pad");
-  n.innerHTML="<p style='margin:0 0 8px'>KV 容量估算：每 token 每层 K+V = 2 x 4 x 192 = 1536 个元素。BF16 下 23 个稀疏层在 1M 上下文约需 66~69 GiB/请求；72 个滑窗层被 512 窗口限制在约 108 MiB。</p>"
-   +"<p style='margin:0;color:var(--dim)'>因此长上下文的瓶颈是 KV 容量与带宽，而不是算力——这也是 fp8 KV 优化的价值所在。</p>";
-  v.appendChild(sec("显存口径",n));
+  const same=el("div","card pad");
+  same.innerHTML = q.sameRange
+    ? "<p style='margin:0 0 8px;color:var(--gr)'>两个版本的量化范围完全一致：都是第 "+q.officialRange+" 层的路由专家，第 "+q.officialBf16.join(", ")+" 层保持 BF16。</p>"
+    : "<p style='margin:0 0 8px;color:var(--am)'>两个版本的量化范围不同，见上表。</p>";
+  same.innerHTML += "<p style='margin:0;color:var(--dim)'>差异只在量化格式：官方是 128x128 block 的 FP8 e4m3，昇腾是 32 元素 block 的 MXFP8。注意力、共享专家、稠密 FFN、embed/lm_head、视觉塔在两个版本里都是 BF16。</p>";
+  v.appendChild(sec("结论",same));
+  const prov=el("div","card pad");
+  [["官方 FP8","modelscope.cn/models/stepfun-ai/Step-5-Preview","model.safetensors.index.json 中 weight_scale_inv 的存在性 + 分片 header 的 dtype"],
+   ["昇腾适配版","modelscope.cn/models/Eco-Tech/Step-5-Preview-w8a8-mxfp8","quant_model_description.json 逐张量标注 + quant_model_weights.safetensors.index.json"]].forEach(([a,b,c])=>{
+    const r=el("div","bind"); r.appendChild(el("div","bind-l",a)); r.appendChild(el("div","bind-n",b));
+    r.appendChild(el("div","bind-f",c)); prov.appendChild(r);
+  });
+  v.appendChild(sec("数据来源",prov));
   return v;
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-const VIEWS = { overview:viewOverview, atlas:renderAtlas, attention:viewAttention, moe:viewMoE, vision:viewVision, quant:viewQuant, compare:viewCompare, deploy:viewDeploy };
+const VIEWS = { overview:viewOverview, atlas:renderAtlas, attention:viewAttention, moe:viewMoE, vision:viewVision, quant:viewQuant };
 function setView(name){
   state.view = name;
   [...document.querySelectorAll(".tab")].forEach(t=> t.classList.toggle("on", t.dataset.k===name));
@@ -739,6 +720,7 @@ window.__edgePath = edgePath;
 window.__nodeBox = nodeBox;
 boot();
 })();
+
 
 
 

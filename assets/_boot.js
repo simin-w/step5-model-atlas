@@ -1,4 +1,4 @@
-﻿const VIEWS = { overview:viewOverview, atlas:renderAtlas, attention:viewAttention, moe:viewMoE, vision:viewVision, quant:viewQuant, compare:viewCompare, deploy:viewDeploy };
+﻿const VIEWS = { overview:viewOverview, atlas:renderAtlas, attention:viewAttention, moe:viewMoE, vision:viewVision, quant:viewQuant };
 function setView(name){
   state.view = name;
   [...document.querySelectorAll(".tab")].forEach(t=> t.classList.toggle("on", t.dataset.k===name));
@@ -29,6 +29,7 @@ window.__edgePath = edgePath;
 window.__nodeBox = nodeBox;
 boot();
 })();
+
 
 
 

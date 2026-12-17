@@ -82,3 +82,11 @@ api.state.stack=[];
 console.log("ALL CHECKS PASSED");
 
 
+console.log("--- quant sources ---");
+for(const s of ["official","ascend"]){ api.state.quantSrc=s; api.setView("quant");
+  const n=walk(ids.view,[]).length; const heat=find(ids.view,".hc").length;
+  console.log(s.padEnd(9),"nodes",n,"heatcells",heat);
+  if(heat<95) throw new Error("heatmap incomplete for "+s); }
+const q=api.A.quant;
+console.log("official",q.fp8Layers.length,q.officialRange,"| ascend",q.ascendFp8Layers.length,q.ascendRange,"| identical:",q.sameRange);
+console.log("QUANT OK");
