@@ -1,4 +1,4 @@
-﻿function nodeBox(n,cols){
+function nodeBox(n,cols){
   const c=cols||TOPCOL;
   const w = n.type==="add" ? 40 : c[n.col].w;
   const h = HGT[n.type]||62;
@@ -192,7 +192,7 @@ function renderDetail(L){
   const ts=L.tensors.filter(t=>(node.keys||[]).some(re=>re.test(t.name)));
   if(state.tab==="io"){
     const ins=topo.edges.filter(e=>e.b===node.id);
-    body.appendChild(el("div","bh","INPUT BINDINGS · "+(ins.length+ts.length)+" 路输入"));
+    body.appendChild(el("div","bh","INPUT BINDINGS · "+(ins.length+ts.length+(node.ext||[]).length)+" 路输入"));
     ins.forEach(e=>{ const s=topo.nodes.find(n=>n.id===e.a); if(!s) return;
       const nm=s.type==="tensor"?s.title:labelOf(s.id);
       body.appendChild(bindCard(e.kind==="residual"?"残差旁路":(e.kind==="weight"?"权重支路":"上游张量"),nm,s.sym||"-",s.act||s.sym||"-",
@@ -200,7 +200,8 @@ function renderDetail(L){
     });
     ts.forEach(t=>body.appendChild(bindCard("权重输入",t.name,t.dtype+" · ["+symShape(t).join(", ")+"]",t.dtype+" · "+shp(t.shape),
       t.src==="header"?("checkpoint · "+t.file):"按已验证模板推导",fmt(prod(t.shape))+" parameters")));
-    if(!ins.length&&!ts.length) body.appendChild(el("div","src","— 无输入绑定 —"));
+    (node.ext||[]).forEach(([nm,sh,desc])=>body.appendChild(bindCard("外部输入 / 元数据",nm,sh,sh,desc)));
+    if(!ins.length&&!ts.length&&!(node.ext||[]).length) body.appendChild(el("div","src","— 无输入绑定 —"));
     const outs=topo.edges.filter(e=>e.a===node.id);
     body.appendChild(el("div","bh","OUTPUT BINDING · "+Math.max(1,outs.length)+" 路产物"));
     if(outs.length) outs.forEach(e=>{ const s=topo.nodes.find(n=>n.id===e.b); if(!s) return;

@@ -96,66 +96,75 @@ function leavesOf(id,L){
   if(!isComp(id,L)) return [id];
   return childrenOf(id,L).flatMap(c=>leavesOf(c,L));
 }
+const EXT={
+  sparse_attn:[["cu_seqlens_q","[Nreq+1] int32","packed query 边界"],["seq_lens / context_lens","[Nreq] int32","各请求本步新增长度 / 已有历史长度"],["block_table","[Nreq, C] int32","逻辑页到物理页映射"],["kv_cache","PA_BBND [blocks, page, Nkv, D]","分页 KV，只 gather 选中 region"]],
+  sliding_attn:[["cu_seqlens_q","[Nreq+1] int32","packed query 边界"],["seq_lens","[Nreq] int32","本步新增 token 数"],["block_table","[Nreq, C] int32","环形缓冲页表"]],
+  topk:[["mean_cache","[Pg, Ps, 1, P] fp8","分页区域摘要缓存"],["actual_kv_lengths","[Nreq] int32","含当前 query 的 KV 长度，mask_mode=3"],["block_table","[Nreq, C] int32","摘要页表"],["cu_seq_lens","[Nreq+1] int32","packed 边界"]],
+  score:[["mean_cache","[Pg, Ps, 1, P] fp8","区域摘要"],["actual_kv_lengths","[Nreq] int32","逐行候选上界"]],
+  summary:[["pending_key / pending_z","[Nreq, 8, 1, P] bf16","未满区域的暂存"]],
+  router:[["seq_lens","[Nreq] int32","用于 EP 的 token 分发"]]
+};
 function leafDefs(L,tp){
   const p=local(tp), S=A.sparse, D={};
-  const B="[B, S, ";
-  const put=(id,cat,f,sym,act)=>{ D[id]={id,cat,f,sym,act,io:sym,keys:K[id]||[],ref:REF[id]||"",va:VA[id]||""}; };
-  put("t_in","tensor","","[B, S, H]",B+C.hidden+"] fp32");
-  put("t_mid","tensor","","[B, S, H]",B+C.hidden+"] fp32");
-  put("t_out","tensor","","[B, S, H]",B+C.hidden+"] fp32");
-  put("t_x","tensor","","[B, S, H]",B+C.hidden+"]");
-  put("t_y","tensor","","[B, S, H]",B+C.hidden+"]");
-  put("t_o","tensor","","[B, S, Nq, D]",B+p.qh+", "+C.headDim+"]");
-  put("t_idx","tensor","","[B, S, Nkv, topk]",B+C.kvGroups+", "+S.topk+"]");
-  put("out_q","tensor","","[B, S, Nq, D]",B+p.qh+", "+C.headDim+"]");
-  put("out_k","tensor","","[B, S, Nkv, D]",B+p.kvh+", "+C.headDim+"]");
-  put("out_v","tensor","","[B, S, Nkv, D]",B+p.kvh+", "+C.headDim+"]");
-  put("add1","add","r = r + attn_out","[B, S, H] fp32",B+C.hidden+"] fp32");
-  put("add2","add","r = r + ffn_out","[B, S, H] fp32",B+C.hidden+"] fp32");
-  put("attn_sub","attn","norm -> qkv+rope -> attention -> gate+o_proj","[B,S,H] -> [B,S,H]",B+C.hidden+"] -> "+B+C.hidden+"]");
-  put("ffn_sub","moe","post_norm -> MoE / dense FFN","[B,S,H] -> [B,S,H]",B+C.hidden+"] -> "+B+C.hidden+"]");
-  if(L.kind==="mtp") put("mtp_fuse","mtp","h = eh_proj(concat(enorm(e), hnorm(h)))","[B,S,H] x2 -> [B,S,H]",B+C.hidden+"] x2 -> "+B+C.hidden+"]");
-  put("input_norm","norm","y = x * rsqrt(mean(x^2)+eps) * w","[B,S,H] -> [B,S,H]",B+C.hidden+"] fp32 -> bf16");
-  put("q_proj","proj","q = x Wq^T","[B,S,H] -> [B,S,Nq,D]",B+C.hidden+"] -> "+B+p.qh+", "+C.headDim+"]");
-  put("k_proj","proj","k = x Wk^T","[B,S,H] -> [B,S,Nkv,D]",B+C.hidden+"] -> "+B+p.kvh+", "+C.headDim+"]");
-  put("v_proj","proj","v = x Wv^T","[B,S,H] -> [B,S,Nkv,D]",B+C.hidden+"] -> "+B+p.kvh+", "+C.headDim+"]");
+  const Hi=Math.max(1,16/tp)/Math.max(1,C.kvGroups/tp);
+  const put=(id,cat,f,sym,act)=>{ D[id]={id,cat,f,sym,act,io:sym,keys:K[id]||[],ref:REF[id]||"",va:VA[id]||"",ext:EXT[id]||[]}; };
+  put("t_in","tensor","","[T, H] fp32 residual","[T, "+C.hidden+"] fp32");
+  put("t_mid","tensor","","[T, H] fp32 residual","[T, "+C.hidden+"] fp32");
+  put("t_out","tensor","","[T, H] fp32 residual","[T, "+C.hidden+"] fp32");
+  put("t_x","tensor","","[T, H]","[T, "+C.hidden+"]");
+  put("t_y","tensor","","[T, H]","[T, "+C.hidden+"]");
+  put("t_o","tensor","","[T, N, D]","[T, "+p.qh+", "+C.headDim+"]");
+  put("t_idx","tensor","","[G, T, topk+1] int32","["+p.kvh+", T, "+(S.topk+1)+"] int32");
+  put("out_q","tensor","","[T, N, D]","[T, "+p.qh+", "+C.headDim+"]");
+  put("out_k","tensor","","[T, Nkv, D]","[T, "+p.kvh+", "+C.headDim+"]");
+  put("out_v","tensor","","[T, Nkv, D]","[T, "+p.kvh+", "+C.headDim+"]");
+  put("add1","add","r = r + attn_out","[T, H] fp32","[T, "+C.hidden+"] fp32");
+  put("add2","add","r = r + ffn_out","[T, H] fp32","[T, "+C.hidden+"] fp32");
+  put("attn_sub","attn","norm -> qkv+rope -> attention -> gate+o_proj","[T, H] -> [T, H]","[T, "+C.hidden+"] -> [T, "+C.hidden+"]");
+  put("ffn_sub","moe","post_norm -> MoE / dense FFN","[T, H] -> [T, H]","[T, "+C.hidden+"] -> [T, "+C.hidden+"]");
+  if(L.kind==="mtp") put("mtp_fuse","mtp","h = eh_proj(cat(enorm(e), hnorm(h)))","[T, H] x2 -> [T, H]","[T, "+C.hidden+"] x2 -> [T, "+C.hidden+"]");
+  put("input_norm","norm","y = x * rsqrt(mean(x^2)+eps) * w","[T, H] fp32 -> bf16","[T, "+C.hidden+"] fp32 -> bf16");
+  put("q_proj","proj","q = x Wq^T","[T, H] -> [T, N*D]","[T, "+C.hidden+"] -> [T, "+p.q+"]");
+  put("k_proj","proj","k = x Wk^T","[T, H] -> [T, Nkv*D]","[T, "+C.hidden+"] -> [T, "+p.kv+"]");
+  put("v_proj","proj","v = x Wv^T","[T, H] -> [T, Nkv*D]","[T, "+C.hidden+"] -> [T, "+p.kv+"]");
   put("q_norm","attn","q = rmsnorm(q) * wq","axis = D","axis = "+C.headDim);
   put("k_norm","attn","k = rmsnorm(k) * wk","axis = D","axis = "+C.headDim);
   put("rope_apply","attn","rope(q,k)","span "+L.rotarySpan+"/D, theta "+L.ropeTheta,"span "+L.rotarySpan+"/"+C.headDim+", theta "+L.ropeTheta);
-  put("qkv_rope","proj","q/k/v = xW^T; q,k = rmsnorm; rope","[B,S,H] -> q[B,S,Nq,D] kv[B,S,Nkv,D]",B+C.hidden+"] -> q"+B+p.qh+","+C.headDim+"] kv"+B+p.kvh+","+C.headDim+"]");
+  put("qkv_rope","proj","fused GEMM -> split -> qk-norm -> rope","[T,H] -> q[T,N,D] kv[T,Nkv,D]","[T,"+C.hidden+"] -> q[T,"+p.qh+","+C.headDim+"] kv[T,"+p.kvh+","+C.headDim+"]");
   if(L.sparse){
-    put("idx_q","dsa","qi = x Wqi^T","[B,S,H] -> [B,S,Ni,P]",B+C.hidden+"] -> "+B+p.idx+", "+S.proxy_dim+"]");
-    put("idx_k","dsa","ki = x Wki^T","[B,S,H] -> [B,S,P]",B+C.hidden+"] -> "+B+S.proxy_dim+"]");
-    put("idx_z","dsa","zi = x Wzi^T","[B,S,H] -> [B,S,P]",B+C.hidden+"] -> "+B+S.proxy_dim+"]");
-    put("idx_w","dsa","w = x Ww^T","[B,S,H] -> [B,S,Ni]",B+C.hidden+"] -> "+B+p.idx+"] fp32");
+    put("idx_q","dsa","qi = x Wqi^T","[T, H] -> [T, G, Hi, P]","[T, "+p.kvh+", "+Hi+", "+S.proxy_dim+"]");
+    put("idx_k","dsa","ki = x Wki^T","[T, H] -> [T, 1, P]","[T, 1, "+S.proxy_dim+"] MQA");
+    put("idx_z","dsa","zi = x Wzi^T","[T, H] -> [T, 1, P]","[T, 1, "+S.proxy_dim+"]");
+    put("idx_w","dsa","w = x Ww^T","[T, H] -> [T, G, Hi] fp32","[T, "+p.kvh+", "+Hi+"] fp32");
     put("idx_qnorm","dsa","qi = rmsnorm(qi); rope","axis = P","axis = "+S.proxy_dim);
     put("idx_knorm","dsa","ki = layernorm(ki); rope","axis = P (+bias)","axis = "+S.proxy_dim);
-    put("summary","dsa","a=softmax_tokens(z); s_r=sum_t a_t*k_t","[B,R,P]",B+"R, "+S.proxy_dim+"], R=ceil(T/"+S.region_block_size+")");
-    put("score","dsa","score=sum_h relu(qi_h . s_r)*w_h","[B*Nkv, S, R] fp32","[B*"+C.kvGroups+", S, R] fp32");
-    put("topk","dsa","idx=topk(score,topk)+current","[B*Nkv, S, topk]","[B*"+C.kvGroups+", S, "+S.topk+"]");
-    put("dsa_indexer","dsa","project -> norm -> compress -> score -> topk","<= topk*region keys/query","<= "+(S.topk*S.region_block_size+S.region_block_size)+" keys/query");
-    put("sparse_attn","dsa","softmax(qk^T/sqrt(D))v on selected regions","[B,S,Nq,D]",B+p.qh+", "+C.headDim+"]");
+    put("summary","dsa","a=softmax_tokens(z); s_r=sum_t a_t*k_t","mean_cache [Pg, Ps, 1, P] fp8","分页摘要，R=ceil(ctx/"+S.region_block_size+")");
+    put("score","dsa","score=sum_h relu(qi_h . s_r)*w_h","scores [G, T, R] fp32","["+p.kvh+", T, R] fp32，R 逐行裁剪");
+    put("topk","dsa","fused score+topk+sort (mask_mode=3)","ids [G, T, topk] -> packed [G, T, topk+1]","["+p.kvh+", T, "+S.topk+"] -> ["+p.kvh+", T, "+(S.topk+1)+"]");
+    put("dsa_indexer","dsa","project -> norm -> compress -> score -> topk","counts [G, T]","每行 min(topk, floor(pos/"+S.region_block_size+"))+1");
+    put("sparse_attn","dsa","GBSA: gather selected regions, exact softmax","q[T,N,D] + PA_BBND -> [T,N,D]","q[T,"+p.qh+","+C.headDim+"] -> [T,"+p.qh+","+C.headDim+"]");
   } else {
-    put("sliding_attn","attn","softmax(qk^T/sqrt(D))v, window W","[B,S,Nq,D], W="+C.window,B+p.qh+", "+C.headDim+"], window "+C.window);
+    put("sliding_attn","attn","causal band attention, window W","q[T,N,D], W="+C.window,"q[T,"+p.qh+","+C.headDim+"], window "+C.window);
   }
-  put("gate_proj","proj","g = x Wg^T","[B,S,H] -> [B,S,Nq]",B+C.hidden+"] -> "+B+p.g+"]");
-  put("gate_apply","proj","o = o * bf16(sigmoid(g))","per head over D","per head over "+C.headDim);
-  put("o_proj","proj","y = o Wo^T","[B,S,Nq*D] -> [B,S,H]",B+p.q+"] -> "+B+C.hidden+"] local");
-  put("gate_o","proj","o=(o*sigmoid(xWg^T))Wo^T","[B,S,Nq*D] -> [B,S,H]",B+p.q+"] -> "+B+C.hidden+"]");
-  put("post_norm","norm","y = rmsnorm(r) * w","[B,S,H] -> [B,S,H]",B+C.hidden+"] fp32 -> bf16");
+  put("gate_proj","proj","g = x Wg^T","[T, H] -> [T, N]","[T, "+C.hidden+"] -> [T, "+p.g+"]");
+  put("gate_apply","proj","o = o * bf16(sigmoid(g))","[T,N,D] * [T,N,1]","逐 head 广播 "+C.headDim+" 维");
+  put("o_proj","proj","y = o Wo^T (RowParallel, local)","[T, N*D] -> [T, H]","[T, "+p.q+"] -> [T, "+C.hidden+"] 局部未归约");
+  put("gate_o","proj","gated_scale + o_proj","[T, N*D] -> [T, H]","[T, "+p.q+"] -> [T, "+C.hidden+"]");
+  put("post_norm","norm","y = rmsnorm(r) * w","[T, H] fp32 -> bf16","[T, "+C.hidden+"] fp32 -> bf16");
   if(L.moe){
-    put("router","moe","p=sigmoid(xWg^T); i=topk(p+bias,K); w=norm(p[i])*scale","[B,S,H] -> [B,S,K]",B+C.hidden+"] -> "+B+C.topk+"]");
-    put("experts","moe","y=sum_j w_j*down_j(clamp_swiglu(gate_j,up_j))","E experts, inner Ei",p.experts+" experts/rank, inner "+C.expertInner);
-    put("shared","moe","y=down(clamp_swiglu(gate(x),up(x)))","inner Es, all tokens","inner "+C.sharedInner);
-    put("moe_block","moe","route top-K of E + shared expert","[B,S,H] -> [B,S,H]",B+C.hidden+"] -> "+B+C.hidden+"]");
+    put("router","moe","p=sigmoid(xWg^T); i=topk(p+bias,K); w=norm(p[i])*scale","[T, H] -> idx[T,K] w[T,K]","[T, "+C.hidden+"] -> [T, "+C.topk+"]");
+    put("experts","moe","grouped GEMM over local experts","[T, H] -> [T, H]",p.experts+" experts/rank, inner "+C.expertInner);
+    put("shared","moe","y=down(clamp_swiglu(gate(x),up(x)))","[T, H] -> [T, H]","inner "+C.sharedInner+"，全部 token");
+    put("moe_block","moe","route top-K of E + shared expert","[T, H] -> [T, H]","[T, "+C.hidden+"] -> [T, "+C.hidden+"]");
   } else {
-    put("dense_mlp","moe","y=down(clamp_swiglu(gate(x),up(x)))","[B,S,H] -> [B,S,I] -> [B,S,H]",B+C.hidden+"] -> "+B+(L.kind==="mtp"?C.inter:p.inter)+"] -> "+B+C.hidden+"]");
+    put("dense_mlp","moe","y=down(clamp_swiglu(gate(x),up(x)))","[T,H] -> [T,I] -> [T,H]","[T,"+C.hidden+"] -> [T,"+(L.kind==="mtp"?C.inter:p.inter)+"] -> [T,"+C.hidden+"]");
   }
-  if(L.kind==="mtp") put("mtp_head","mtp","logits = rmsnorm(h) Wout^T","[B,S,H] -> [B,S,V]",B+C.hidden+"] -> "+B+C.vocab+"]");
+  if(L.kind==="mtp") put("mtp_head","mtp","logits = rmsnorm(h) Wout^T","[T, H] -> [T, V]","[T, "+C.hidden+"] -> [T, "+C.vocab+"]");
   const TT={t_in:"X · hidden_states / residual stream",t_mid:"U · updated residual stream",t_out:"Y · layer output residual",
     t_x:"x · 上游输入",t_y:"y · 本子层输出",t_o:"o · attention output",t_idx:"selected region ids",
     out_q:"q · rotated",out_k:"k · rotated",out_v:"v · raw"};
-  Object.keys(TT).forEach(k=>{ if(D[k]) D[k].title=TT[k]; });  ["attn_sub","ffn_sub"].concat(Object.keys(COMPOSITE)).forEach(cid=>{
+  Object.keys(TT).forEach(k=>{ if(D[k]) D[k].title=TT[k]; });
+  ["attn_sub","ffn_sub"].concat(Object.keys(COMPOSITE)).forEach(cid=>{
     if(D[cid]) D[cid].keys = leavesOf(cid,L).flatMap(k=>K[k]||[]);
   });
   return D;
@@ -263,6 +272,7 @@ function buildTopo(L,tp,level){
   link("experts","t_y"); link("shared","t_y","branch");
   return {nodes,edges,rows:4,cols};
 }
+
 
 
 
