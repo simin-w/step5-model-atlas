@@ -160,6 +160,8 @@ function leafDefs(L,tp){
     put("dense_mlp","moe","y=down(clamp_swiglu(gate(x),up(x)))","[T,H] -> [T,I] -> [T,H]","[T,"+C.hidden+"] -> [T,"+(L.kind==="mtp"?C.inter:p.inter)+"] -> [T,"+C.hidden+"]");
   }
   if(L.kind==="mtp") put("mtp_head","mtp","logits = rmsnorm(h) Wout^T","[T, H] -> [T, V]","[T, "+C.hidden+"] -> [T, "+C.vocab+"]");
+  if(D.sliding_attn) D.sliding_attn.math = "记请求 r 的第 i 个 query，绝对位置 p = context_len[r] + i。\n\n[1] GQA 映射：Q head h 用哪一组 KV\n    g(h) = floor(h / (N / Nkv))      TP1: 64/4=16 个 Q head 共享 1 组\n\n[2] 可见 key 集合（因果 ∩ 滑窗）\n    J(p) = { q | max(0, p-511) <= q <= p }\n    p < 512 时自动截断为 {0..p}，无需 padding\n\n[3] 打分（缩放 1/sqrt(D)）\n    s[h,q] = dot(Q[p,h,:], Kcache[g(h),q,:]) / sqrt(192)\n\n[4] softmax（FP32 累加）\n    a[h,q] = exp(s[h,q]) / sum_{q' in J(p)} exp(s[h,q'])\n\n[5] 加权求和\n    O[p,h,:] = sum_{q in J(p)} a[h,q] * Vcache[g(h),q,:]\n\n输出 [T,N,D] -> reshape [T, N*D]，再交给逐头门控。\n注意：本步新算的 K/V 先写入环形缓冲，再参与上式；\n      缓冲只有 512 槽，更早的 K/V 已被覆盖丢弃。";
+  if(D.sparse_attn) D.sparse_attn.math = "记请求 r 的第 i 个 query，绝对位置 p = context_len[r] + i。\n\n[1] 索引器选区（每个 KV group 独立）\n    score[g,p,r] = sum_h relu(dot(qi[g,p,h], summary[r])) * w[g,p,h]\n    候选 r < floor(p/8)          当前区域不参与竞争\n    S(g,p) = top512(score) + { floor(p/8) }   共 <= 513 个区域\n\n[2] 展开成 token 集合\n    J(g,p) = ( 并集_{r in S(g,p)} tokens(r) ) ∩ { q <= p }\n    满区域 8 个 token；当前区域只有 p%8+1 个\n    |J| <= 512*8 + 8 = 4104\n\n[3] GQA 映射：同组 16 个 Q head 共享同一个 J\n    g(h) = floor(h / (N / Nkv))\n\n[4] 精确打分（只在选中 token 上，不是近似）\n    s[h,q] = dot(Q[p,h,:], Kcache[g(h),q,:]) / sqrt(192)\n\n[5] softmax（FP32）+ 加权求和\n    a[h,q] = softmax over J(g(h),p)\n    O[p,h,:] = sum_{q in J} a[h,q] * Vcache[g(h),q,:]\n\n输出 [T,N,D] -> [T, N*D]。\n稀疏的是「访问哪些 token」，块内数学与全注意力完全一致。\nK/V 全长保存（不截断），因为选区可能落在任意远处。";
   const TT={t_in:"X · hidden_states / residual stream",t_mid:"U · updated residual stream",t_out:"Y · layer output residual",
     t_x:"x · 上游输入",t_y:"y · 本子层输出",t_o:"o · attention output",t_idx:"selected region ids",
     out_q:"q · rotated",out_k:"k · rotated",out_v:"v · raw"};
@@ -272,6 +274,8 @@ function buildTopo(L,tp,level){
   link("experts","t_y"); link("shared","t_y","branch");
   return {nodes,edges,rows:4,cols};
 }
+
+
 
 
 

@@ -210,9 +210,10 @@ function renderDetail(L){
   } else if(state.tab==="math"){
     body.appendChild(el("div","bh","数学定义"));
     body.appendChild(el("div","math",esc(node.f||"—")));
+    if(node.math) body.appendChild(el("pre","mathblock",esc(node.math)));
     body.appendChild(el("div","op-d",(Z.ops[node.id]||{}).d||""));
     if(node.sym){ body.appendChild(el("div","bh","形状"));
-      body.appendChild(bindCard("符号 / 实际",labelOf(node.id),node.sym,node.act||node.sym,"B=batch, S=序列长度, H=hidden")); }
+      body.appendChild(bindCard("符号 / 实际",labelOf(node.id),node.sym,node.act||node.sym,"T=本步 query token 总数(Σ seq_lens)；N/Nkv=本 rank Q/KV 头数；D=head_dim；H=hidden")); }
     body.appendChild(el("div","bh","本层参数"));
     const rows=[["层类型",Z.kinds[L.kind]],["注意力",Z.attnKind[L.attn]],["RoPE 跨度",L.rotarySpan+" / "+C.headDim],["rope theta",String(L.ropeTheta)]];
     if(L.window) rows.push(["滑动窗口",String(L.window)]);

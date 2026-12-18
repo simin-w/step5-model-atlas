@@ -226,3 +226,4 @@ pre.code{margin:0;padding:9px 10px;font-family:var(--mono);font-size:11px;line-h
 .qbtn:hover{color:var(--fg);border-color:var(--cy)}
 .qbtn.on{background:var(--panel);border-color:var(--cy);color:var(--cy)}
 .qhint{font-size:11.5px;color:var(--dim2);margin-left:6px}
+pre.mathblock{margin:10px 0 0;padding:11px 12px;background:#0c1117;border:1px solid var(--line);border-radius:8px;font-family:var(--mono);font-size:11px;line-height:1.75;color:#c8d4e2;white-space:pre;overflow:auto}
